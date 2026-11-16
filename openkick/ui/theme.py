@@ -44,6 +44,8 @@ DANGER = "#E07A72"
 
 RIGHT = "#2DD4BF"       # body right side
 LEFT = "#A78BFA"        # body left side
+RIGHT_PRINT = "#0E9384"  # the same sides on white paper (the screen colours are too pale there)
+LEFT_PRINT = "#6E56CF"
 CENTER = "#E8EAED"
 
 SANS = "IBM Plex Sans"

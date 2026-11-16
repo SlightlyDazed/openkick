@@ -78,7 +78,18 @@ class Chart(QWidget):
         data = self.series()
         t = A.times(proj)
         dur = proj.video.duration or 1
-        plot = QRectF(rect.left() + 56, rect.top() + 14, rect.width() - 72, rect.height() - 44)
+        top = 14 if interactive else 34              # on paper the legend goes above the plot
+        plot = QRectF(rect.left() + 56, rect.top() + top, rect.width() - 72, rect.height() - top - 30)
+        if not interactive and data:
+            p.setFont(theme.font(12))
+            fm = QFontMetricsF(p.font())
+            x = plot.left()
+            for m, _, _ in data:
+                p.setPen(QPen(QColor(m.color), 3, Qt.SolidLine, Qt.RoundCap))
+                p.drawLine(QPointF(x, rect.top() + 14), QPointF(x + 16, rect.top() + 14))
+                p.setPen(QColor(pal["text"]))
+                p.drawText(QPointF(x + 22, rect.top() + 18), m.name)
+                x += 22 + fm.horizontalAdvance(m.name) + 22
         if data:
             allv = np.concatenate([v[np.isfinite(v)] for _, v, _ in data if np.isfinite(v).any()] or [np.array([0, 1])])
             lo, hi = float(allv.min()), float(allv.max())
@@ -259,7 +270,61 @@ def flagged(p, phases) -> dict[int, list[str]]:
             limit = max(FLAG_SPREADS * spread, FLAG_MIN_DEG)
             for i, x in enumerate(vals):
                 if np.isfinite(x) and abs(x - mid) > limit:
-                    out.setdefault(i, []).append(f"{m.name} {what} {x - mid:+.0f}°")
+                    out.setdefault(i, []).append((abs(x - mid), f"{m.name} {what} {x - mid:+.0f}°"))
+    return {i: [text for _, text in sorted(found, reverse=True)] for i, found in out.items()}
+
+
+def joint_summary(p, colors: dict | None = None) -> list[tuple[str, list[dict]]]:
+    """Per joint: a row per side (lowest, highest and range, each (typical, spread or None)) and,
+    with both sides, their difference. The same numbers on the page and in the report."""
+    from openkick.core.cycling import typical
+    colors = colors or SIDE_COLORS
+    phases = usable_phases(p)
+    near = A.facing_side(p) if p.pose.has_data else None
+    out = []
+    for title, sides in angle_groups(p):
+        rows, typ = [], {}
+        for side in ("left", "right", ""):
+            if side not in sides:
+                continue
+            m = sides[side]
+            if len(phases) >= 2:
+                lo, hi = per_phase(p, m, phases)
+                (a, sa), (b, sb), (c, sc) = typical(lo), typical(hi), typical(hi - lo)
+            else:
+                s = A.stats(p, m)
+                a, b = (s.minimum, s.maximum) if s.minimum is not None else (np.nan, np.nan)
+                c, sa, sb, sc = b - a, None, None, None
+            typ[side] = (a, b, c)
+            rows.append({"label": tr("Left") if side == "left" else tr("Right") if side == "right" else m.name,
+                         "color": colors.get(side, m.color), "min": (a, sa), "max": (b, sb), "rom": (c, sc),
+                         "note": tr("far from the camera") if side and near and side != near and len(sides) > 1 else ""})
+        if "left" in typ and "right" in typ:
+            (a1, b1, c1), (a2, b2, c2) = typ["left"], typ["right"]
+            rows.append({"label": tr("Right − left"), "color": theme.DIM, "bold": False,
+                         "min": (a2 - a1, None), "max": (b2 - b1, None), "rom": (c2 - c1, None)})
+        out.append((title, rows))
+    return out
+
+
+def cycle_curves(p, colors: dict | None = None) -> list[tuple[str, list]]:
+    """Per joint, the average phase of each side: [(title, [(label, colour, mean, sd)])]."""
+    colors = colors or SIDE_COLORS
+    phases = usable_phases(p)
+    if len(phases) < 2:
+        return []
+    out = []
+    for title, sides in angle_groups(p):
+        curves = []
+        for side in ("left", "right", ""):
+            if side not in sides:
+                continue
+            C = cycles(A.series(p, sides[side]).value, phases)
+            if len(C) >= 2:
+                label = tr("Left") if side == "left" else tr("Right") if side == "right" else sides[side].name
+                curves.append((label, colors.get(side, sides[side].color), C.mean(0), C.std(0)))
+        if curves:
+            out.append((title, curves))
     return out
 
 
@@ -324,7 +389,13 @@ class JointCard(QFrame):
 
 
 class CycleChart(QWidget):
-    """One joint over the average phase (0–100 %): mean line and ± 1 SD band, one per side."""
+    """One joint over the average phase (0–100 %): mean line and ± 1 SD band, one per side.
+    Drawn on the screen's dark card, or on white paper for a report (image())."""
+
+    SCREEN = {"bg": theme.CARD, "edge": theme.CARD_LINE, "title": theme.TEXT, "legend": theme.TEXT_2,
+              "grid": theme.LINE, "axis": theme.DIM, "band": 45}
+    PAPER = {"bg": "#FFFFFF", "edge": "#FFFFFF", "title": "#1D2430", "legend": "#3D4550",
+             "grid": "#E6E6E2", "axis": "#6B6F78", "band": 40}
 
     def __init__(self, title: str, curves: list[tuple[str, str, np.ndarray, np.ndarray]], parent=None):
         super().__init__(parent)
@@ -333,19 +404,32 @@ class CycleChart(QWidget):
 
     def paintEvent(self, _):
         p = QPainter(self)
+        self.draw(p, QRectF(self.rect()), self.SCREEN)
+
+    def image(self, w: int, h: int) -> QImage:
+        """The chart on white, at twice the size for print."""
+        img = QImage(w * 2, h * 2, QImage.Format_ARGB32_Premultiplied)
+        img.setDevicePixelRatio(2)
+        img.fill(QColor("#FFFFFF"))
+        p = QPainter(img)
+        self.draw(p, QRectF(0, 0, w, h), self.PAPER)
+        p.end()
+        return img
+
+    def draw(self, p: QPainter, r: QRectF, pal: dict):
         p.setRenderHint(QPainter.Antialiasing)
-        r = QRectF(self.rect())
-        p.fillRect(r, QColor(theme.CARD))
-        p.setPen(QPen(QColor(theme.CARD_LINE), 1))
-        p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 6, 6)
-        p.setPen(QColor(theme.TEXT))
+        p.fillRect(r, QColor(pal["bg"]))
+        if pal["edge"] != pal["bg"]:
+            p.setPen(QPen(QColor(pal["edge"]), 1))
+            p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 6, 6)
+        p.setPen(QColor(pal["title"]))
         p.setFont(theme.font(14, 600))
         p.drawText(QRectF(r.left() + 16, r.top() + 10, r.width() - 32, 22), Qt.AlignLeft | Qt.AlignVCenter, self.title)
         p.setFont(theme.font(12))
         x = r.right() - 16
         for label, color, _, _ in reversed(self.curves):           # legend, right-aligned
             w = QFontMetricsF(p.font()).horizontalAdvance(label)
-            p.setPen(QColor(theme.TEXT_2))
+            p.setPen(QColor(pal["legend"]))
             p.drawText(QRectF(x - w, r.top() + 10, w, 22), Qt.AlignVCenter, label)
             p.setPen(QPen(QColor(color), 3, Qt.SolidLine, Qt.RoundCap))
             p.drawLine(QPointF(x - w - 22, r.top() + 21), QPointF(x - w - 8, r.top() + 21))
@@ -366,9 +450,9 @@ class CycleChart(QWidget):
         p.setFont(theme.font(11))
         v = lo
         while v <= hi + 1e-9:
-            p.setPen(QPen(QColor(theme.LINE), 1))
+            p.setPen(QPen(QColor(pal["grid"]), 1))
             p.drawLine(QPointF(plot.left(), Y(v)), QPointF(plot.right(), Y(v)))
-            p.setPen(QColor(theme.DIM))
+            p.setPen(QColor(pal["axis"]))
             p.drawText(QRectF(r.left(), Y(v) - 8, 42, 16), Qt.AlignRight | Qt.AlignVCenter, f"{v:g}°")
             v += step
         for k in (0, 25, 50, 75, 100):
@@ -383,7 +467,7 @@ class CycleChart(QWidget):
                 band.lineTo(X(xs[k]), Y(mean[k] - sd[k]))
             band.closeSubpath()
             c = QColor(color)
-            c.setAlpha(45)
+            c.setAlpha(pal["band"])
             p.setPen(Qt.NoPen)
             p.setBrush(c)
             p.drawPath(band)
@@ -599,63 +683,26 @@ class ResultsPage(QWidget):
 
     # ── 1. summary ──
     def _summary(self):
-        from openkick.core.cycling import typical
         _clear(self.summary_box)
         p = self.ctl.project
-        groups = angle_groups(p)
-        if not groups:
+        found = joint_summary(p)
+        if not found:
             return
         phases = usable_phases(p)
         sub = (tr("Typical phase ± how much it changes from one phase to the next ({n} phases).", n=len(phases))
                if len(phases) >= 2 else tr("Over the whole clip. Mark phases to see the typical one and how much it varies."))
         self.summary_box.addWidget(_title(tr("Summary"), sub))
-        near = A.facing_side(p) if p.pose.has_data else None
         grid = QGridLayout()
         grid.setHorizontalSpacing(12)
         grid.setVerticalSpacing(12)
-        for k, (title, sides) in enumerate(groups):
-            rows, typ = [], {}
-            for side in ("left", "right", ""):
-                if side not in sides:
-                    continue
-                m = sides[side]
-                if len(phases) >= 2:
-                    lo, hi = per_phase(p, m, phases)
-                    (a, sa), (b, sb), (c, sc) = typical(lo), typical(hi), typical(hi - lo)
-                else:
-                    s = A.stats(p, m)
-                    a, b = (s.minimum, s.maximum) if s.minimum is not None else (np.nan, np.nan)
-                    c, sa, sb, sc = b - a, None, None, None
-                typ[side] = (a, b, c)
-                rows.append({"label": tr("Left") if side == "left" else tr("Right") if side == "right" else m.name,
-                             "color": SIDE_COLORS.get(side, m.color), "min": (a, sa), "max": (b, sb), "rom": (c, sc),
-                             "note": tr("far from the camera") if side and near and side != near and len(sides) > 1 else ""})
-            if "left" in typ and "right" in typ:
-                (a1, b1, c1), (a2, b2, c2) = typ["left"], typ["right"]
-                rows.append({"label": tr("Right − left"), "color": theme.DIM, "bold": False,
-                             "min": (a2 - a1, None), "max": (b2 - b1, None), "rom": (c2 - c1, None)})
+        for k, (title, rows) in enumerate(found):
             grid.addWidget(JointCard(title, rows), k // 2, k % 2)
         self.summary_box.addLayout(grid)
 
     # ── 2. the average phase ──
     def _cycles(self):
         _clear(self.cycle_box)
-        p = self.ctl.project
-        phases = usable_phases(p)
-        if len(phases) < 2:
-            return
-        charts = []
-        for title, sides in angle_groups(p):
-            curves = []
-            for side in ("left", "right", ""):
-                if side not in sides:
-                    continue
-                C = cycles(A.series(p, sides[side]).value, phases)
-                if len(C) >= 2:
-                    label = tr("Left") if side == "left" else tr("Right") if side == "right" else sides[side].name
-                    curves.append((label, SIDE_COLORS.get(side, sides[side].color), C.mean(0), C.std(0)))
-            if curves:
-                charts.append(CycleChart(title, curves))
+        charts = [CycleChart(title, curves) for title, curves in cycle_curves(self.ctl.project)]
         if not charts:
             return
         self.cycle_box.addWidget(_title(tr("Average phase"),

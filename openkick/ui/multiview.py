@@ -2116,6 +2116,11 @@ class SidePanel(QWidget):
         self.swap_btn.setToolTip(tr("Finds frames where the detector took one leg or arm for the other, and fixes them"))
         self.swap_btn.clicked.connect(self._fix_swaps)
         c.addWidget(self.swap_btn)
+        self.import_btn = QPushButton(tr("Use the corrections of a 2D project…"))
+        self.import_btn.setToolTip(tr("The points you corrected by hand in a 2D project (.okick) of one of these videos "
+                                      "become corrections here: the 3D keeps to them and the other videos follow"))
+        self.import_btn.clicked.connect(self._import_2d)
+        c.addWidget(self.import_btn)
         lay.addWidget(card)
 
         lay.addWidget(_section(tr("Selected point")))
@@ -2484,6 +2489,46 @@ class SidePanel(QWidget):
             f = self.ctl.frame(sel[0])
             self.ctl.push([s.revert_point(sel[0], f, sel[1])], tr("Revert {joint}", joint=joint_name(sel[1])))
 
+    def _import_2d(self):
+        """The hand corrections of a 2D project of one of the session's videos, brought in here."""
+        from openkick.core.project import Project
+        s = self.ctl.session
+        if not s or not s.solved:
+            return
+        path, _ = QFileDialog.getOpenFileName(self, tr("Use the corrections of a 2D project…"), "",
+                                              tr("OpenKick project") + " (*.okick)")
+        if not path:
+            return
+        try:
+            p = Project.load(path)
+        except Exception as e:  # noqa: BLE001 - reported to the user
+            QMessageBox.warning(self, APP_NAME, tr("The project could not be opened:\n{error}", error=str(e)))
+            return
+        name = Path(p.video.path).name
+        views = [k for k, v in enumerate(s.views) if Path(v.meta.path).name == name and v.frame_count == p.frame_count]
+        if not views:
+            views = [k for k, v in enumerate(s.views) if v.frame_count == p.frame_count]
+        if len(views) != 1:
+            QMessageBox.warning(self, APP_NAME, tr("This project is not of any of the session's videos ({name}).", name=name))
+            return
+        trust = QMessageBox.question(
+            self, APP_NAME, tr("Take the hips of that project as placed by hand, where you corrected the legs? "
+                               "From the side the hip cannot be seen well: this makes the 3D keep to the hip you "
+                               "accepted in 2D.")) == QMessageBox.Yes
+        from PySide6.QtWidgets import QApplication
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            edits, info = s.import_corrections(views[0], p, follow=True,
+                                               trust=("left_hip", "right_hip") if trust else ())
+        finally:
+            QApplication.restoreOverrideCursor()
+        if not info["points"]:
+            self.ctl.message.emit(tr("That project has no points corrected by hand"))
+            return
+        self.ctl.push(edits, tr("Corrections of a 2D project"))
+        self.ctl.message.emit(tr("{n} points of {frames} frames brought into video {v} (Ctrl+Z to undo)",
+                                 n=info["points"], frames=info["frames"], v=views[0] + 1))
+
     def _fix_swaps(self):
         edits, n = self.ctl.session.fix_swaps()
         if not n:
@@ -2835,10 +2880,12 @@ class MultiviewWindow(QMainWindow):
         more = QToolButton()
         more.setIcon(icons.icon("chevron_down", theme.TEXT_2, 16))
         more.setFixedSize(26, 34)
-        more.setToolTip(tr("Save with another name"))
+        more.setToolTip(tr("Save with another name, or every video as a 2D analysis"))
         more.setPopupMode(QToolButton.InstantPopup)
         menu = QMenu(more)
         menu.addAction(icons.icon("save", theme.TEXT_2, 16), tr("Save as…") + "    Ctrl+Shift+S", self.save_as)
+        menu.addSeparator()
+        menu.addAction(icons.icon("video", theme.TEXT_2, 16), tr("Export every video as 2D…"), self.export_views)
         more.setMenu(menu)
         t.addWidget(more)
         from openkick.ui.report import report_menu
@@ -3101,6 +3148,56 @@ class MultiviewWindow(QMainWindow):
         finally:
             QApplication.restoreOverrideCursor()
         self.hint.setText(tr("Report saved: {path}", path=path))
+
+    def export_views(self) -> bool:
+        """Every video of the session as a 2D analysis, with the 3D skeleton seen from its camera:
+        for each, its project (.okick), CSV, PDF report and video with the skeleton, in one folder."""
+        s = self.ctl.session
+        if not s or not s.solved:
+            return False
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+        from PySide6.QtWidgets import QApplication, QProgressDialog
+
+        from openkick.multiview.decompose import export_view
+        base = self._base()
+        folder = QFileDialog.getExistingDirectory(self, tr("Export every video as 2D…"), str(base.parent))
+        if not folder:
+            return False
+        self.stop()
+        n = len(s.views)
+        dlg = QProgressDialog(tr("Exporting every video as 2D…"), tr("Cancel"), 0, 100 * n, self)
+        dlg.setWindowTitle(APP_NAME)
+        dlg.setWindowModality(Qt.WindowModal)
+        dlg.setMinimumDuration(0)
+        activity = self.ctl.activity()
+        written = []
+        try:
+            for k in range(n):
+                if dlg.wasCanceled():
+                    break
+                dlg.setLabelText(tr("Video {n} of {total}…", n=k + 1, total=n))
+                dlg.setValue(100 * k)
+                QApplication.processEvents()
+
+                def progress(done, total, k=k):
+                    dlg.setValue(100 * k + int(100 * done / max(1, total)))
+                    QApplication.processEvents()
+                    return not dlg.wasCanceled()
+                written.append(export_view(s, k, folder, base.name, activity, progress=progress))
+        except Exception as e:  # noqa: BLE001 - reported to the user
+            dlg.close()
+            QMessageBox.critical(self, APP_NAME, tr("The videos could not be exported:\n{error}", error=str(e)))
+            return False
+        dlg.close()
+        if not written:
+            return False
+        QMessageBox.information(self, APP_NAME, tr(
+            "{n} videos written as 2D analyses in {folder}: for each one its project (.okick), CSV, PDF report "
+            "and video with the skeleton. The skeleton is the 3D one seen from each camera.",
+            n=len(written), folder=folder))
+        QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
+        return True
 
     def save_as(self) -> bool:
         s = self.ctl.session

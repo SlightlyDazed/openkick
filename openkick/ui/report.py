@@ -23,12 +23,13 @@ from openkick.core import report_data as D
 from openkick.core.subject import Subject, describe
 from openkick.i18n import tr
 from openkick.ui import icons, theme
-from openkick.ui.exporters import CSS, _table, print_pdf
+from openkick.ui.exporters import CSS, _pairs, _table, print_pdf
 
 MORE_CSS = """
-.notes { background: #F4F6F8; padding: 8pt; }
-.warn { color: #9A3412; }
-.small { color: #5B6474; font-size: 8.5pt; }
+.mark { font-size: 1pt; margin: 0; }
+.notes { background: #F4F4F1; }
+.warn { color: #A4530C; }
+.small { color: #6B6F78; font-size: 8.5pt; }
 """
 LIMITS = ("The 3D analysis is experimental. Knee, hip and ankle were checked against a motion capture laboratory "
           "in squats, sit-to-stand, drop jumps and walking (4 to 8 degrees of mean error); cycling has not been "
@@ -124,6 +125,9 @@ class NotesDialog(QDialog):
 
 # ── a report, in sections ──────────────────────────────────────────────
 
+PAGE_WIDTH = 990          # the text width of an A4 page with the reports' margins, in document pixels
+
+
 class Report:
     """What a report says, in order: written out as HTML (for the PDF) or as plain text."""
 
@@ -139,8 +143,10 @@ class Report:
         self.images[name] = img
         self.add("image", name, width)
 
-    def html(self, doc: QTextDocument) -> str:
+    def html(self, doc: QTextDocument, breaks: frozenset = frozenset()) -> str:
+        """`breaks`: the headings and figures (by anchor) that start a new page."""
         out, row = [], []
+        self._figures, self._breaks, heads = 0, breaks, 0
 
         def flush():
             if row:
@@ -153,20 +159,68 @@ class Report:
                 row.append(f"<img src='{a[0]}' width='{a[1]}'>")
                 continue
             flush()
-            if kind in ("h1", "h2", "h3"):
-                out.append(f"<{kind}>{e(a[0])}</{kind}>")
+            if kind in ("h2", "h3"):
+                heads += 1
+                brk = " style='page-break-before: always'" if f"h{heads}" in breaks else ""
+                out.append(f"<{kind}{brk}><a name='h{heads}'></a>{e(a[0])}</{kind}>")
+            elif kind == "h1":
+                out.append(f"<h1>{e(a[0])}</h1>")
             elif kind == "meta":
                 out.append(f"<p class='meta'>{e(a[0])}</p>")
             elif kind == "p":
                 out.append(f"<p class='{a[1]}'>{e(a[0])}</p>")
             elif kind == "table":
-                out.append(_table(a[0], a[1], a[2]))
+                out.append(_table(a[0], a[1], a[2], a[3] if len(a) > 3 else None))
+            elif kind == "kv":
+                out.append(_pairs(a[0], a[1] if len(a) > 1 else 2))
+            elif kind == "figure":
+                out.append(self._figure(doc, *a))
             elif kind == "notes":
-                out.append("<div class='notes'>" + "<br>".join(e(line) for line in a[0].splitlines()) + "</div>")
+                out.append("<table width='100%' cellpadding='8' cellspacing='0'><tr><td class='notes'>"
+                           + "<br>".join(e(line) for line in a[0].splitlines()) + "</td></tr></table>")
             elif kind == "foot":
                 out.append(f"<p class='foot'>{e(a[0])}</p>")
         flush()
         return "<body>" + "".join(out) + "</body>"
+
+    def _figure(self, doc: QTextDocument, title: str, pictures: list, caption: str, per_row: int = 2) -> str:
+        """A heading, its pictures (as many to a row as fit, up to per_row) and a caption, between
+        two markers: when the document is laid out, a figure that would cross a page goes to the
+        next one whole (_keep_together)."""
+        e = html.escape
+        rows, line, used = [], [], 0
+        for name, width in pictures:
+            if line and (len(line) >= per_row or used + width > PAGE_WIDTH):
+                rows.append(line)
+                line, used = [], 0
+            line.append((name, width))
+            used += width + 8
+        if line:
+            rows.append(line)
+        lines = []
+        for line in rows:
+            cells = ""
+            for name, width in line:
+                doc.addResource(QTextDocument.ImageResource, QUrl(name), self.images[name])
+                cells += f"<td align='center'><img src='{name}' width='{width}'></td>"
+            lines.append(f"<tr>{cells}</tr>")
+        n = self._figures = getattr(self, "_figures", 0) + 1
+        grid = f"<table cellspacing='0' cellpadding='3' align='center'>{''.join(lines)}</table>"
+        head = f"<h2>{e(title)}</h2>" if title else ""
+        foot = f"<p class='caption'>{e(caption)}</p>" if caption else ""
+        brk = " style='page-break-before: always'" if f"fig{n}" in self._breaks else ""
+        return (f"<p class='mark'{brk}><a name='fig{n}'></a>&#8203;</p>{head}{grid}{foot}"
+                f"<p class='mark'><a name='fig{n}end'></a>&#8203;</p>")
+
+    def figure(self, title: str, pictures: list, caption: str = "", per_row: int = 2, max_height: int = 330):
+        """pictures: [(name, QImage, largest width)]; each is shrunk to `max_height` (a tall phone
+        video would otherwise fill the page)."""
+        sized = []
+        for name, img, width in pictures:
+            self.images[name] = img
+            aspect = img.width() / max(1, img.height())
+            sized.append((name, int(min(width, max_height * aspect))))
+        self.add("figure", title, sized, caption, per_row)
 
     def text(self) -> str:
         out = []
@@ -181,16 +235,64 @@ class Report:
                 out += [a[0], ""]
             elif kind == "table":
                 out += [text_table(a[0], a[1]), ""]
+            elif kind == "kv":
+                out += [text_table(["", ""], [list(x) for x in a[0]]).split("\n", 2)[-1], ""]
+            elif kind == "figure" and a[0]:
+                out += ["", a[0], "-" * len(a[0]), a[2], ""] if a[2] else ["", a[0], "-" * len(a[0])]
         return "\n".join(out).rstrip() + "\n"
 
     def save(self, path: str):
         if path.lower().endswith(".txt"):
             Path(path).write_text(self.text(), encoding="utf-8")
             return
+        breaks: set = set()
+
+        def lay_out(doc):                # find where to break, write the report again with the breaks
+            for _ in range(60):
+                doc.setHtml(self.html(doc, frozenset(breaks)))
+                more = _break_before(doc, breaks)
+                if more is None:
+                    return
+                breaks.add(more)
         doc = QTextDocument()
         doc.setDefaultStyleSheet(CSS + MORE_CSS)
         doc.setHtml(self.html(doc))
-        print_pdf(doc, path, self.title)
+        print_pdf(doc, path, self.title, prepare=lay_out)
+
+
+def _break_before(doc: QTextDocument, done: set) -> str | None:
+    """On a document laid out on its pages: the first figure that would cross a page, or heading
+    too near the foot of one, that should start a new page (its anchor), or None."""
+    page = doc.pageSize().height()
+    layout = doc.documentLayout()
+    layout.documentSize()
+    found = []                                   # (anchor, block) in order
+    b = doc.begin()
+    while b.isValid():
+        it = b.begin()
+        while not it.atEnd():
+            names = it.fragment().charFormat().anchorNames()
+            if names:
+                found.append((names[0], b))
+                break
+            it += 1
+        b = b.next()
+    marks = dict(found)
+    for name, block in found:
+        if name in done:
+            continue
+        r = layout.blockBoundingRect(block)
+        if name.startswith("fig") and not name.endswith("end"):
+            end = marks.get(name + "end")
+            if end is None:
+                continue
+            y1 = layout.blockBoundingRect(end).bottom()
+            if int(r.top() // page) != int(y1 // page) and y1 - r.top() < 0.95 * page:
+                return name
+        elif name.startswith("h") and r.top() > 0.2 * page:
+            if page - (r.bottom() % page) < 0.09 * page:
+                return name
+    return None
 
 
 def text_table(columns: list, rows: list) -> str:
@@ -226,17 +328,21 @@ def _foot(r: Report):
                   f"{tr('Developed by {name}', name=AUTHOR)} · {date.today().isoformat()}")
 
 
-def _charts(r: Report, prefix: str, lines: list, width: int = 640):
-    """Knee, hip and ankle over the cycle, one under the other: `lines` [(label, colour, {"knee": curve...})]."""
+def _charts(r: Report, prefix: str, lines: list, title: str = "", caption: str = "", width: int = 480):
+    """Knee, hip and ankle over the cycle, two to a row and kept with their heading:
+    `lines` [(label, colour, {"knee": curve...})]."""
     from openkick.ui.compare import CURVES, CycleChart
+    pics = []
     for key, label in CURVES:
         items = [(name, color, curves.get(key)) for name, color, curves in lines if curves and curves.get(key)]
         if not items:
             continue
         chart = CycleChart(tr(label))
+        chart.colors = CycleChart.PAPER
         chart.set_items(items)
-        r.picture(f"{prefix}_{key}.png", chart.image(900, 300), width)
-        r.add("break")
+        pics.append((f"{prefix}_{key}.png", chart.image(560, 260), width))
+    if pics:
+        r.figure(title, pics, caption)
 
 
 # ── a 3D session ───────────────────────────────────────────────────────
@@ -318,10 +424,17 @@ def session_document(window, kind, res, item, evaluator, notes, appendix, pictur
     who = _who(s.subject, anonymous)
     if who and not who.empty:
         r.add("h2", tr("Patient"))
-        r.add("table", [tr("Item"), tr("Value")], describe(who, tr), 2)
+        r.add("kv", [tuple(x) for x in describe(who, tr)], 2)
     _observations(r, evaluator, notes)
 
-    rows = [[tr("Video {n}", n=i + 1), Path(v.meta.path).name, f"{v.meta.width}×{v.meta.height}", f"{v.meta.fps:.2f}",
+    def _clean_fname(fn: str) -> str:
+        name = Path(fn).name
+        if len(name) > 34:
+            stem, ext = Path(name).stem, Path(name).suffix
+            return stem[:26] + "…" + ext
+        return name
+
+    rows = [[tr("Video {n}", n=i + 1), _clean_fname(v.meta.path), f"{v.meta.width}×{v.meta.height}", f"{v.meta.fps:.2f}",
              f"{s.offsets[i]:+.3f} s" if s.offsets else "—", tr("handheld, compensated") if v.handheld else tr("still")]
             for i, v in enumerate(s.views)]
     r.add("h2", tr("Recording"))
@@ -331,11 +444,10 @@ def session_document(window, kind, res, item, evaluator, notes, appendix, pictur
     doubtful = [side for side, ok in (item.reliable.items() if item else []) if not ok]
     pending = sum(1 for e in s.stretches() if not e["reviewed"])
     r.add("h2", tr("How far it can be trusted"))
-    r.add("table", [tr("Item"), tr("Value")],
-          [[tr("Overall"), tr(LEVELS[q["level"]][0])], [tr("The videos disagree"), f"{num(q['mismatch_cm'])} cm"],
-           [tr("The leg bones change length"), f"{num(q['legs_variation'], 0)} %"],
-           [tr("Points reconstructed"), f"{num(100 * q['reconstructed'], 0)} %"],
-           [tr("Points corrected by hand"), str(q["manual"])], [tr("Doubtful stretches left to check"), str(pending)]], 1)
+    r.add("kv", [(tr("Overall"), tr(LEVELS[q["level"]][0])), (tr("The videos disagree"), f"{num(q['mismatch_cm'])} cm"),
+                 (tr("The leg bones change length"), f"{num(q['legs_variation'], 0)} %"),
+                 (tr("Points reconstructed"), f"{num(100 * q['reconstructed'], 0)} %"),
+                 (tr("Points corrected by hand"), str(q["manual"])), (tr("Doubtful stretches left to check"), str(pending))], 2)
     if doubtful:
         legs = " / ".join(tr("left") if d == "left" else tr("right") for d in doubtful)
         r.add("p", tr("The 3D of the {side} leg is doubtful: its thigh or shank changes length by more than 10 %. "
@@ -353,11 +465,10 @@ def session_document(window, kind, res, item, evaluator, notes, appendix, pictur
             r.add("h3", tb.title)
             r.add("table", tb.columns, tb.rows, 1)
         if pictures and kind == "cycling" and item is not None and item.curves:
-            from openkick.ui.compare import COLORS
-            r.add("h2", tr("The mean pedal stroke"))
-            _charts(r, "cycle", [(tr("Right leg"), COLORS[0], item.curves.get("right")),
-                                 (tr("Left leg"), COLORS[1], item.curves.get("left"))])
-            r.add("p", tr("From 0 to 100 % of the stroke; the band is how much it varies from one stroke to the next."), "small")
+            _charts(r, "cycle", [(tr("Right leg"), theme.RIGHT_PRINT, item.curves.get("right")),
+                                 (tr("Left leg"), theme.LEFT_PRINT, item.curves.get("left"))],
+                    tr("The mean pedal stroke"),
+                    tr("From 0 to 100 % of the stroke; the band is how much it varies from one stroke to the next."))
         if any("*" in str(row[0]) for tb in main for row in tb.rows):
             r.add("p", tr(STAR), "small")
     else:
@@ -368,18 +479,19 @@ def session_document(window, kind, res, item, evaluator, notes, appendix, pictur
         keep = ctl.row
         ctl.set_row(row)
         QApplication.processEvents()
-        r.add("h2", tr("One moment, in every video and in 3D"))
+        pics = []
         for i, cv in enumerate(window.canvases):
             buttons = [b for b in cv.findChildren(QWidget) if b.isVisible()]   # its own buttons stay out
             for b in buttons:
                 b.hide()
-            r.picture(f"view{i}.png", cv.grab().toImage(), 300)
+            pics.append((f"view{i}.png", cv.grab().toImage(), 480))
             for b in buttons:
                 b.show()
-        r.picture("view3d.png", window.view3d.grab().toImage(), 300)
+        pics.append(("view3d.png", window.view3d.grab().toImage(), 480))
         ctl.set_row(keep)
-        r.add("p", tr("At {t} s. Coloured skeleton: what the detector saw; white lines: the 3D seen from that camera.",
-                      t=num(s.t[row] - s.t[0], 2)), "small")
+        r.figure(tr("One moment, in every video and in 3D"), pics,
+                 tr("At {t} s. Coloured skeleton: what the detector saw; white lines: the 3D seen from that camera.",
+                    t=num(s.t[row] - s.t[0], 2)), per_row=min(4, len(pics)), max_height=300)
     if appendix:
         for tb in later:
             r.add("h2", tr("Appendix") + " · " + tb.title)
@@ -437,3 +549,227 @@ def comparison_report(window, path: str, evaluator: str = "", notes: str = "", a
         r.add("p", tr(LIMITS), "small")
     _foot(r)
     r.save(path)
+
+
+# ── a 2D project ───────────────────────────────────────────────────────
+
+LIMITS_2D = ("Measured on one video. Against a motion capture laboratory, the 2D angles of the leg nearer the "
+             "camera come out with 7 to 10 degrees of mean error at the knee and 6 to 8 at the hip; the ankle "
+             "(12 to 20) is not reliable with one camera and the elbow is not valid. They depend on the camera "
+             "being square to the plane of the movement. OpenKick measures; it is not a medical device.")
+
+
+def _fmt(value, spread=None, sign=False) -> str:
+    if value is None or not np.isfinite(value):
+        return "—"
+    text = f"{value:+.0f}°" if sign else f"{value:.0f}°"
+    if spread is not None and np.isfinite(spread):
+        text += f" ± {spread:.0f}"
+    return text
+
+
+def _frame_picture(p, frame: int, width: int = 900):
+    """One frame of the video with the skeleton and the measurements drawn on it."""
+    from PySide6.QtGui import QImage, QPainter
+
+    from openkick.core.video import VideoReader
+    from openkick.ui import overlay
+    try:
+        with VideoReader(p.video) as reader:
+            rgb = np.ascontiguousarray(reader.frame(frame))
+    except Exception:  # noqa: BLE001 - a missing video only leaves the picture out
+        return None
+    img = QImage(rgb.data, rgb.shape[1], rgb.shape[0], 3 * rgb.shape[1], QImage.Format_RGB888).copy()
+    layers = {"skeleton": True, "angles": True, "trajectories": True, "distances": True, "markers": False, "notes": False}
+    painter = QPainter(img)
+    overlay.paint(painter, p, frame, overlay.View(1.0, 0.0, 0.0),
+                  overlay.Options(layers=layers, k=max(1.0, p.video.width / 1100), show_markers=False))
+    painter.end()
+    return img.scaledToWidth(min(width * 2, img.width()))
+
+
+def _moment(p) -> int:
+    """A frame worth showing: in the middle phase, where its first angle bends most; else mid-clip."""
+    from openkick.ui import results as R
+    phases = R.usable_phases(p)
+    angles = [m for m in p.measurements if m.kind == "angle" and m.visible]
+    if phases and angles:
+        ph = phases[len(phases) // 2]
+        from openkick.core import analysis as A
+        v = A.series(p, angles[0]).value[ph.start:ph.end + 1]
+        if np.isfinite(v).any():
+            return ph.start + int(np.nanargmax(v))
+    return p.frame_count // 2
+
+
+def project_document(p, chart, appendix: bool = True, pictures: bool = True, angles3d=None) -> Report:
+    """The report of a 2D project, in the order of its Results page: summary, average phase, the
+    whole video, the phases, the template's analysis; the long tables as an appendix.
+    `angles3d` [(name, per-frame value)]: a video taken from a 3D session; its real 3D angles go
+    next to the 2D ones seen from this camera."""
+    from openkick.core import analysis as A
+    from openkick.core import templates
+    from openkick.core.cycling import typical
+    from openkick.plugins import PluginContext
+    from openkick.ui import results as R
+    tpl = templates.find(p.template)
+    r = Report(p.title)
+    r.add("h1", p.title)
+    v = p.video
+    meta = [Path(v.path).name, f"{v.duration:.2f} s", f"{v.fps:.0f} fps"]
+    if tpl:
+        meta.append(tr("template “{name}”", name=tpl.label))
+    meta.append(tr("calibrated 1 m = {px} px", px=round(p.calibration.px_per_m)) if p.calibration
+                else tr("not calibrated (speeds in px/s)"))
+    meta.append(date.today().isoformat())
+    r.add("meta", " · ".join(meta))
+    if not p.subject.empty:
+        r.add("h2", tr("Patient"))
+        r.add("kv", [tuple(x) for x in describe(p.subject, tr)], 2)
+
+    phases = R.usable_phases(p)
+    paper = {"left": theme.LEFT_PRINT, "right": theme.RIGHT_PRINT}
+
+    # 1. summary, joint by joint
+    found = R.joint_summary(p, paper)
+    if found:
+        r.add("h2", tr("Summary"))
+        rows, marks = [], []
+        for title, sides in found:
+            for k, row in enumerate(sides):
+                diff = row.get("bold") is False
+                label = row["label"] + (f" ({row['note']})" if row.get("note") else "")
+                rows.append([title if k == 0 else "", label,
+                             _fmt(row["min"][0], row["min"][1], diff), _fmt(row["max"][0], row["max"][1], diff),
+                             _fmt(row["rom"][0], row["rom"][1], diff)])
+                marks.append("")
+        r.add("table", [tr("Joint"), tr("Side"), tr("Min."), tr("Max."), tr("Range of motion")], rows, 2, marks)
+        r.add("p", tr("Typical phase ± how much it changes from one phase to the next ({n} phases).", n=len(phases))
+              if len(phases) >= 2 else tr("Over the whole clip. Mark phases to see the typical one and how much it varies."),
+              "small")
+
+    # 1b. a video of a 3D session: the real angles against those seen from this camera
+    if angles3d:
+        rows = []
+        by_name = {m.name: m for m in p.measurements if m.kind == "angle"}
+        with np.errstate(invalid="ignore"):
+            for name, real in angles3d:
+                m = by_name.get(name)
+                seen = A.series(p, m).value if m is not None else np.full(len(real), np.nan)
+                ok3, ok2, both = np.isfinite(real), np.isfinite(seen), np.isfinite(real) & np.isfinite(seen)
+                if not ok3.any():
+                    continue
+                diff = float(np.mean(np.abs(seen[both] - real[both]))) if both.any() else np.nan
+                rows.append([name, _fmt(np.nanmin(real)), _fmt(np.nanmax(real)), _fmt(np.ptp(real[ok3])),
+                             _fmt(np.nanmin(seen)) if ok2.any() else "—", _fmt(np.nanmax(seen)) if ok2.any() else "—",
+                             _fmt(np.ptp(seen[ok2])) if ok2.any() else "—", _fmt(diff)])
+        if rows:
+            r.add("h2", tr("Real 3D angles and the 2D seen from this camera"))
+            r.add("table", [tr("Angle"), tr("3D min."), tr("3D max."), tr("3D range"), tr("2D min."), tr("2D max."),
+                            tr("2D range"), tr("Mean difference")], rows, 1)
+            r.add("p", tr("This video is one of the views of a 3D session: its skeleton is the 3D reconstruction seen "
+                          "from this camera. The 3D angles are the real ones, the same in every view; the 2D ones are "
+                          "what this camera sees, and their difference is how much its viewpoint distorts them. "
+                          "The rest of the report measures the 2D ones."), "small")
+
+    # 2. the average phase
+    curves = R.cycle_curves(p, paper)
+    if curves:
+        pics = [(f"cycle_{k}.png", R.CycleChart(title, cv).image(560, 260), 480) for k, (title, cv) in enumerate(curves)]
+        r.figure(tr("Average phase"), pics,
+                 tr("Each phase stretched from 0 to 100 %. Line: mean of the phases; band: ± 1 standard deviation."))
+
+    # 3. the whole video, and one moment of it
+    if chart is not None:
+        old = chart.mode
+        shown = []
+        for mode in ("angle", "speed"):
+            chart.mode = mode
+            if chart.series():
+                shown.append((f"chart_{mode}.png", chart.render_image(1000, 300, light=True), 980))
+        chart.mode = old
+        if shown:
+            r.figure(tr("Over the whole video"), shown, "", 1, max_height=400)
+    if pictures and p.pose.has_data:
+        f = _moment(p)
+        img = _frame_picture(p, f)
+        if img is not None:
+            r.figure(tr("One moment of the video"), [("frame.png", img, 640)],
+                     tr("Frame {n} · {t} s.", n=f + 1, t=f"{A.times(p)[f]:.2f}"), 1)
+
+    # 4. phase by phase: the typical one and those far from it
+    ms = [m for m in p.measurements if m.kind in ("angle", "trajectory") and m.visible]
+    t = A.times(p)
+
+    def cells(m, a, b):
+        s = A.stats(p, m, a, b)
+        return (f"{A.format_value(s.minimum, '°')} – {A.format_value(s.maximum, '°')}" if m.kind == "angle"
+                else A.format_value(s.maximum, A.series(p, m).unit))
+    cols = [tr("Phase"), tr("Interval"), tr("Duration")] + \
+        [f"{m.name} " + (tr("min–max") if m.kind == "angle" else tr("peak speed")) for m in ms]
+    every = [[ph.name, f"{t[ph.start]:.2f} – {t[ph.end]:.2f} s", f"{t[ph.end] - t[ph.start]:.2f} s"]
+             + [cells(m, ph.start, ph.end) for m in ms] for ph in phases]
+    if ms and len(phases) >= 2:
+        flags = R.flagged(p, phases)
+        typ = [tr("Typical"), "", f"{typical(t[ph.end] - t[ph.start] for ph in phases)[0]:.2f} s"]
+        for m in ms:
+            if m.kind == "angle":
+                lo, hi = R.per_phase(p, m, phases)
+                typ.append(f"{A.format_value(typical(lo)[0], '°')} – {A.format_value(typical(hi)[0], '°')}")
+            else:
+                typ.append(A.format_value(typical(A.stats(p, m, ph.start, ph.end).maximum for ph in phases)[0],
+                                          A.series(p, m).unit))
+        rows = [typ + [""]] + [every[i] + [tr("Review")] for i in sorted(flags)]
+        r.add("h2", tr("By phase"))
+        r.add("table", cols + [""], rows, 1, ["strong"] + ["flag"] * len(flags))
+        r.add("p", (tr("Phases far from the typical one, worth checking in the video: {list}.",
+                       list=", ".join(f"{phases[i].name} ({flags[i][0]})" for i in sorted(flags)))
+                    if flags else tr("No phase is far from the typical one.")) + " "
+              + (tr("Every phase is in the appendix.") if appendix else ""), "small")
+    elif ms:
+        r.add("h2", tr("By phase"))
+        rows = every + [[tr("Whole clip"), f"{t[0]:.2f} – {t[-1]:.2f} s", f"{t[-1] - t[0]:.2f} s"]
+                        + [cells(m, 0, p.frame_count - 1) for m in ms]]
+        r.add("table", cols, rows, 1)
+
+    # 5. the template's analysis
+    later = []
+    if p.template in ("cycling", "gait"):
+        import importlib
+        try:
+            plugin = importlib.import_module(f"openkick.plugins.builtin.{p.template}").PLUGINS[0]
+            res = plugin.run(PluginContext(p))
+        except Exception:  # noqa: BLE001 - a failing analysis leaves its part out, not the report
+            res = None
+        if res is not None:
+            r.add("h2", res.title or plugin.label)
+            lines = (res.summary or "").split("\n")
+            if lines and lines[0]:
+                r.add("p", lines[0], "")
+            warn = [ln for ln in lines[1:] if ln.startswith("•") or ln.endswith(":")]
+            if warn:
+                r.add("p", " ".join(warn), "warn")
+            for tb in res.tables:
+                if not tb.rows:
+                    continue
+                if tb.detail:
+                    later.append(tb)
+                    continue
+                r.add("h3", tb.title)
+                r.add("table", tb.columns, tb.rows, 1)
+            notes = [ln for ln in lines[1:] if ln and ln not in warn]
+            if notes:
+                r.add("p", " ".join(notes), "small")
+
+    # 6. appendix
+    if appendix:
+        if len(phases) >= 2 and ms:
+            r.add("h2", tr("Appendix") + " · " + tr("Every phase"))
+            r.add("table", cols, every, 1)
+        for tb in later:
+            r.add("h2", tr("Appendix") + " · " + tb.title)
+            r.add("table", tb.columns, tb.rows, 1)
+    r.add("h2", tr("Limits"))
+    r.add("p", tr(LIMITS_2D), "small")
+    _foot(r)
+    return r

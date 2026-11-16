@@ -37,8 +37,9 @@ def export_landmarks(project: Project, path: str | Path):
             w.writerow(row)
 
 
-def export_measurements(project: Project, path: str | Path):
-    """One row per frame: time, phase and every measurement value."""
+def export_measurements(project: Project, path: str | Path, extra: list | None = None):
+    """One row per frame: time, phase and every measurement value. `extra`: more columns,
+    [(heading, one value per frame)] (the 3D angles of a video taken from a 3D session)."""
     ms = project.measurements
     t = A.times(project)
     with open(path, "w", newline="", encoding="utf-8") as f:
@@ -55,6 +56,9 @@ def export_measurements(project: Project, path: str | Path):
             if m.kind in ("trajectory", "point"):
                 head += [f"{m.name} x (px)", f"{m.name} y (px)"]
                 series += [s.xy[:, 0], s.xy[:, 1]]
+        for heading, values in extra or []:
+            head.append(heading)
+            series.append(np.asarray(values, float))
         w.writerow(head)
         for i in range(project.frame_count):
             ph = project.phase_at(i)

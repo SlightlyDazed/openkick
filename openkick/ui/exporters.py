@@ -52,6 +52,10 @@ class VideoExportWorker(QThread):
             stream = out.add_stream(codec, rate=Fraction(meta.fps).limit_denominator(100000))
             stream.width, stream.height, stream.pix_fmt = w, h, "yuv420p"
             stream.time_base = meta.time_base
+            # the encoder counts in the video's own ticks too: counting in frames of the mean rate,
+            # two frames of a variable-rate video (phones, messaging apps) closer than the mean
+            # would get the same time and the muxer refuses the second
+            stream.codec_context.time_base = meta.time_base
             if codec == "libx264":
                 stream.options = {"crf": "18", "preset": "medium"}
             else:
@@ -86,113 +90,67 @@ class VideoExportWorker(QThread):
 
 
 CSS = """
-body { font-family: 'IBM Plex Sans'; color: #1B1F24; font-size: 10pt; }
-h1 { font-family: 'Space Grotesk'; font-size: 22pt; margin: 0 0 2pt 0; }
-h2 { font-size: 12pt; margin: 16pt 0 6pt 0; }
-.meta { color: #5B6474; }
+body { font-family: 'IBM Plex Sans'; color: #1D2430; font-size: 9.5pt; }
+h1 { font-size: 18pt; font-weight: 600; margin: 0 0 2pt 0; }
+h2 { font-size: 12pt; font-weight: 600; margin: 14pt 0 5pt 0; }
+h3 { font-size: 10pt; font-weight: 600; margin: 9pt 0 3pt 0; }
+.meta { color: #6B6F78; }
 table { border-collapse: collapse; width: 100%; }
-th { background: #F1F3F6; color: #3D4550; text-align: left; padding: 5pt 7pt; font-weight: 600; }
-td { padding: 5pt 7pt; border-bottom: 1px solid #E4E7EC; }
-td.num { font-family: 'IBM Plex Mono'; }
-.kpi { font-family: 'IBM Plex Mono'; font-size: 18pt; }
-.foot { color: #8B94A3; font-size: 8pt; }
-td.dot { color: #9A3412; font-weight: 600; }
+th { background: #F2F2EF; color: #3D4550; text-align: left; font-weight: 600; }
+th.num { text-align: right; }
+td { border-bottom: 1px solid #E6E6E2; }
+td.num { text-align: right; }
+td.strong { font-weight: 600; }
+td.key { color: #6B6F78; }
+td.flag { color: #A4530C; font-weight: 600; white-space: nowrap; }
+td.dot { color: #A4530C; font-weight: 600; }
+.caption { color: #6B6F78; font-size: 8.5pt; }
+.foot { color: #8E9099; font-size: 8pt; }
 """
 
 
-def _table(cols, rows, num_from=1) -> str:
-    head = "".join(f"<th>{html.escape(str(c))}</th>" for c in cols)
+def _table(cols, rows, num_from=1, marks=None) -> str:
+    """A table: text in the first `num_from` columns, numbers (right-aligned) after. `marks`: a CSS
+    class per row ("strong" for a summary row, "flag" to point a row out), or None."""
+    e = html.escape
+
+    def cls(i, extra=""):
+        return " ".join(x for x in ("num" if i >= num_from else "", extra) if x)
+    head = "".join(f"<th class='{cls(i)}'>{e(str(c))}</th>" for i, c in enumerate(cols))
     body = ""
-    for r in rows:
-        body += "<tr>" + "".join(
-            f"<td class='{'num' if i >= num_from else ''}{' dot' if '●' in str(v) else ''}'>{html.escape(str(v))}</td>"
-            for i, v in enumerate(r)) + "</tr>"
-    return f"<table width='100%' cellspacing='0' cellpadding='4'><tr>{head}</tr>{body}</table>"   # Qt ignores CSS padding
+    for k, r in enumerate(rows):
+        mark = marks[k] if marks and k < len(marks) else ""
+        cells = []
+        for i, v in enumerate(r):
+            extra = "dot" if "●" in str(v) else ("flag" if mark == "flag" and i == len(r) - 1 else
+                                                  "strong" if mark == "strong" else "")
+            cells.append(f"<td class='{cls(i, extra)}'>{e(str(v))}</td>")
+        body += "<tr>" + "".join(cells) + "</tr>"
+    return f"<table width='100%' cellspacing='0' cellpadding='5'><tr>{head}</tr>{body}</table>"   # Qt ignores CSS padding
 
 
-def write_pdf(project: Project, chart, path: str):
-    p = project
-    t = templates.find(p.template)
-    doc = QTextDocument()
-    doc.setDefaultStyleSheet(CSS)
-    parts = [f"<h1>{html.escape(p.title)}</h1>"]
-    meta = [Path(p.video.path).name, f"{p.video.duration:.2f} s", tr("{n} frames", n=p.frame_count)]
-    if t:
-        meta.append(tr("template “{name}”", name=t.label))
-    meta.append(tr("calibrated 1 m = {px} px", px=round(p.calibration.px_per_m)) if p.calibration
-                else tr("not calibrated (speeds in px/s)"))
-    parts.append(f"<p class='meta'>{html.escape(' · '.join(meta))}</p>")
-
-    # the patient
-    if not p.subject.empty:
-        from openkick.core.subject import describe
-        parts.append(f"<h2>{html.escape(tr('Patient'))}</h2>" + _table([tr("Item"), tr("Value")], describe(p.subject, tr), 2))
-
-    # key figures
-    kpis = []
-    for m in p.measurements:
-        s = A.stats(p, m)
-        unit = A.series(p, m).unit
-        if m.kind == "angle":
-            kpis.append((tr("ROM · {name}", name=m.name), A.format_value(s.range, "°"),
-                         f"{A.format_value(s.minimum, '°')} – {A.format_value(s.maximum, '°')}"))
-        elif m.kind == "trajectory":
-            kpis.append((tr("Peak speed · {name}", name=m.name), A.format_value(s.maximum, unit),
-                         tr("at {t} s", t=f"{s.t_max:.2f}") if s.t_max is not None else ""))
-    if kpis:
-        cells = "".join(f"<td><div class='meta'>{html.escape(a)}</div><div class='kpi'>{html.escape(b)}</div>"
-                        f"<div class='meta'>{html.escape(c)}</div></td>" for a, b, c in kpis[:4])
-        parts.append(f"<table cellspacing='0'><tr>{cells}</tr></table>")
-
-    # charts
-    for mode, title in (("angle", tr("Joint angles")), ("speed", tr("Speeds"))):
-        old = chart.mode
-        chart.mode = mode
-        if chart.series():
-            img = chart.render_image(900, 340, light=True)
-            doc.addResource(QTextDocument.ImageResource, QUrl(f"chart_{mode}.png"), img)
-            parts.append(f"<h2>{html.escape(title)}</h2><img src='chart_{mode}.png' width='640'>")
-        chart.mode = old
-
-    # phases table
-    times = A.times(p)
-    ms = [m for m in p.measurements if m.kind in ("angle", "trajectory")]
-    ranges = [(ph.name, ph.start, ph.end) for ph in p.phases] + [(tr("Whole clip"), 0, p.frame_count - 1)]
-    cols = [tr("Phase"), tr("Interval"), tr("Duration")] + \
-           [f"{m.name} " + (tr("min–max") if m.kind == "angle" else tr("peak speed")) for m in ms]
-    rows = []
-    for name, a, b in ranges:
-        row = [name, f"{times[a]:.2f} – {times[b]:.2f} s", f"{times[b] - times[a]:.2f} s"]
-        for m in ms:
-            s = A.stats(p, m, a, b)
-            row.append(f"{A.format_value(s.minimum, '°')} – {A.format_value(s.maximum, '°')}" if m.kind == "angle"
-                       else A.format_value(s.maximum, A.series(p, m).unit))
-        rows.append(row)
-    parts.append(f"<h2>{html.escape(tr('Phases'))}</h2>" + _table(cols, rows))
-
-    # built-in plugin tables (ROM + velocities)
-    from openkick.plugins.builtin import rom_report, velocities
-    ctx = PluginContext(p)
-    for plugin in (rom_report.PLUGINS[0], velocities.PLUGINS[0]):
-        res = plugin.run(ctx)
-        for tb in res.tables:
-            parts.append(f"<h2>{html.escape(plugin.label)} · {html.escape(tb.title)}</h2>" + _table(tb.columns, tb.rows))
-    if p.template in ("cycling", "gait"):
-        import importlib
-        plugin = importlib.import_module(f"openkick.plugins.builtin.{p.template}").PLUGINS[0]
-        c_res = plugin.run(ctx)
-        if c_res.summary:
-            parts.append(f"<p>{html.escape(c_res.summary)}</p>")
-        for tb in c_res.tables:
-            parts.append(f"<h2>{html.escape(tb.title or plugin.label)}</h2>" + _table(tb.columns, tb.rows))
-    parts.append(f"<p class='foot'>{html.escape(tr('Generated with OpenKick {v} · openkick project', v=__version__))}"
-                 f" · {html.escape(tr('Developed by {name}', name=AUTHOR))}</p>")
-    doc.setHtml("<body>" + "".join(parts) + "</body>")
-    print_pdf(doc, path, p.title)
+def _pairs(pairs, per_row: int = 2) -> str:
+    """Label and value, `per_row` pairs side by side (a patient record, the recording's quality)."""
+    e = html.escape
+    body = ""
+    for k in range(0, len(pairs), per_row):
+        cells = ""
+        for label, value in pairs[k:k + per_row]:
+            cells += f"<td class='key' width='{int(20 * 2 / per_row)}%'>{e(str(label))}</td><td width='{int(30 * 2 / per_row)}%'>{e(str(value))}</td>"
+        cells += "<td></td><td></td>" * (per_row - len(pairs[k:k + per_row]))
+        body += f"<tr>{cells}</tr>"
+    return f"<table width='100%' cellspacing='0' cellpadding='4'>{body}</table>"
 
 
-def print_pdf(doc: QTextDocument, path: str, title: str):
-    """An A4 PDF of a report written as HTML."""
+def write_pdf(project: Project, chart, path: str, appendix: bool = True, pictures: bool = True):
+    """The PDF report of a 2D project (see ui/report.py, project_document)."""
+    from openkick.ui.report import project_document
+    project_document(project, chart, appendix, pictures).save(path)
+
+
+def print_pdf(doc: QTextDocument, path: str, title: str, prepare=None):
+    """An A4 PDF of a report written as HTML. `prepare(doc)` runs once the page size is set
+    (to move what should not be split across pages)."""
     writer = QPdfWriter(path)
     writer.setPageSize(QPageSize(QPageSize.A4))
     writer.setPageMargins(QMarginsF(16, 16, 16, 16), QPageLayout.Millimeter)
@@ -200,4 +158,6 @@ def print_pdf(doc: QTextDocument, path: str, title: str):
     writer.setTitle(title)
     writer.setCreator(f"OpenKick {__version__} — {AUTHOR}")
     doc.setPageSize(QSizeF(writer.width(), writer.height()))
+    if prepare is not None:
+        prepare(doc)
     doc.print_(writer)

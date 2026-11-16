@@ -829,3 +829,60 @@ def test_saving_and_reopening_sessions(tmp_path, monkeypatch):
     w.deleteLater()
     app.processEvents()
     assert not errors, errors
+
+
+def test_session_taken_apart_into_2d_videos(tmp_path):
+    """Each video of a 3D session becomes a 2D project whose skeleton is the 3D seen from that
+    camera; its CSV has the 2D and the 3D angles, and it gets a report."""
+    _app()
+    from openkick.core import landmarks as L
+    from openkick.core.project import Project
+    from openkick.multiview import decompose as DC
+    s, _ = make()
+    _on_real_file(s)
+    s.solve()
+    for k in range(len(s.views)):
+        xy, z, rows = DC.view_points(s, k)
+        inside = np.flatnonzero(rows >= 0)
+        assert len(inside) > 0.5 * len(rows)
+        f = int(inside[len(inside) // 2])
+        expected = s.projection(k, int(rows[f]))[I["right_knee"]]
+        if k == 0:                                     # the first video's frames are the rows themselves
+            assert np.allclose(xy[f, L.INDEX["right_knee"]], expected, atol=1.0)
+        assert np.isnan(xy[f, L.INDEX["left_pinky"]]).all()          # what the 3D has not: empty
+        assert np.isfinite(z[f, L.INDEX["right_knee"]])
+    out = DC.export_view(s, 1, tmp_path, "toma", video=False)
+    p = Project.load(out["project"])
+    names = [m.name for m in p.measurements if m.kind == "angle"]
+    assert len(names) == 6 and p.pose.detector == "3d"              # knee, hip, ankle of both legs
+    head = out["csv"].read_text(encoding="utf-8").splitlines()[0]
+    assert all(f"{n} 3D (°)" in head for n in names)
+    assert out["pdf"].stat().st_size > 20_000
+
+
+def test_corrections_of_a_2d_project_come_into_the_3d():
+    """Points corrected by hand in a 2D project of one of the videos become corrections of that
+    video: the 3D keeps to them; a trusted point (the hip) counts as hand-placed too."""
+    from openkick.core import landmarks as L
+    from openkick.core.project import SRC_MANUAL
+    from openkick.multiview import decompose as DC
+    s, _ = make()
+    s.solve()
+    k = 1
+    p = DC.view_project(s, k)
+    knee, hip = L.INDEX["right_knee"], L.INDEX["right_hip"]
+    frames = np.arange(20, 40)
+    p.pose.xy[frames, knee] += np.float32([12.0, -6.0])          # the knee moved by hand
+    p.pose.source[frames, knee] = SRC_MANUAL
+    want = p.pose.xy[frames, knee].astype(float)
+    edits, info = s.import_corrections(k, p, follow=True, trust=("right_hip",))
+    s.update(recalibrate=False)
+    assert info["joints"]["right_knee"] == len(frames) and info["joints"]["right_hip"] == len(frames)
+    v = s.views[k]
+    assert (v.source[frames, I["right_knee"]] == 2).all() and (v.source[frames, I["right_hip"]] == 2).all()
+    xy, _, rows = DC.view_points(s, k)
+    ok = frames[rows[frames] >= 0]
+    assert len(ok) and np.nanmedian(np.linalg.norm(xy[ok, knee] - want[ok - frames[0]], axis=1)) < 3.0
+    for e in reversed(edits):                                     # undo puts everything back
+        e.apply(s, False)
+    assert not (v.source[frames, I["right_knee"]] == 2).any()

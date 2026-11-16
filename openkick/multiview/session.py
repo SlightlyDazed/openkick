@@ -1206,6 +1206,58 @@ class Session:
             out[group] = [clear & (who == v) & ~o["manual"][v].any(axis=1) for v in range(V)]
         return out
 
+    def import_corrections(self, view: int, project, follow: bool = True, trust: tuple = ()) -> tuple[list[Edit], dict]:
+        """Bring the points corrected by hand in a 2D project of the same video into video `view`,
+        as corrections made here: the 3D point then stays on their rays (MANUAL_WEIGHT) and, with
+        `follow`, the other videos agree with them (follow). Only the hand-placed points come: the
+        rest of the video keeps this session's detection. The 2D points the 3D skeleton has not
+        (hands, face corners) are left out. Returns the undo records and {"points", "frames",
+        "joints": {name: points}}. `trust`: 2D point names (e.g. "left_hip") taken as hand-placed
+        wherever the project has a correction, even if they were left as detected (a hip that cannot
+        be seen from the side but was accepted as it was). ValueError if the project is not of that video."""
+        from openkick.core import landmarks as L
+        from openkick.multiview.decompose import TO_2D
+        v = self.views[view]
+        pose = project.pose
+        if project.frame_count != v.frame_count:
+            raise ValueError(f"the project has {project.frame_count} frames and video {view + 1} has {v.frame_count}")
+        pairs = [(L.INDEX[b], G.IDX[a]) for a, b in TO_2D.items()]
+        hand = np.stack([pose.source[:, i2] == SRC_MANUAL for i2, _ in pairs], axis=1)
+        corrected = hand.any(axis=1)
+        for name in trust:
+            if name in L.INDEX:
+                k = next((k for k, (i2, _) in enumerate(pairs) if i2 == L.INDEX[name]), None)
+                if k is not None:
+                    hand[:, k] |= corrected
+        hand &= np.isfinite(pose.xy[:, [i2 for i2, _ in pairs]]).all(axis=-1)
+        frames = np.flatnonzero(hand.any(axis=1))
+        if not len(frames):
+            return [], {"points": 0, "frames": 0, "joints": {}}
+        start, end = int(frames[0]), int(frames[-1])
+        before = _snap(v, start, end)
+        joints = {}
+        for k, (i2, j3) in enumerate(pairs):
+            fs = np.flatnonzero(hand[:, k])
+            if not len(fs):
+                continue
+            for f in fs:                         # both keep the pixels of each frame (stable() undoes a hand-held camera)
+                v.xy[f, j3] = pose.xy[f, i2]
+                v.source[f, j3], v.score[f, j3] = SRC_MANUAL, 1.0
+            joints[G.HALPE26[j3]] = len(fs)
+        edits = [Edit(view, start, end, before, _snap(v, start, end))]
+        self._touch()
+        if follow and self.cams is not None and len(self.views) >= 2:
+            for k, (i2, j3) in enumerate(pairs):
+                fs = np.flatnonzero(hand[:, k])
+                if not len(fs):
+                    continue
+                runs = np.split(fs, np.flatnonzero(np.diff(fs) > 1) + 1)     # one follow per stretch
+                for run in runs:
+                    a, b = int(run[0]), int(run[-1])
+                    snap = _snap(v, a, b)
+                    edits += self.follow(view, Edit(view, a, b, snap, snap), j3)
+        return edits, {"points": int(hand.sum()), "frames": int(len(frames)), "joints": joints}
+
     def fix_swaps(self) -> tuple[list[Edit], int]:
         """Apply find_swaps(). Returns the undo records and how many frames changed."""
         found = self.find_swaps()
