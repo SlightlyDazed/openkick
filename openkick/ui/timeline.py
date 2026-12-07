@@ -451,6 +451,13 @@ class Timeline(QWidget):
                 from openkick.core.gait import short_name
                 short = fm.elidedText(short_name(ph.name), Qt.ElideNone, int(w))
                 p.drawText(rect, Qt.AlignCenter, short if fm.horizontalAdvance(short) <= w else short[:1])
+            elif w >= 6:
+                from openkick.core.gait import short_name
+                short = short_name(ph.name)[:1]
+                p.save()
+                p.setFont(theme.font(7, 700))
+                p.drawText(rect, Qt.AlignCenter, short)
+                p.restore()
 
     def _curve(self, p: QPainter, m, r: QRectF):
         project = self.ctl.project

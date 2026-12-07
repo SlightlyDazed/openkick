@@ -131,6 +131,7 @@ class MultiviewController(QObject):
         self._world, self._world_key = None, None
         self._gait, self._gait_key = None, None
         self._cycling, self._cycling_key = None, None
+        self._kick, self._kick_key = None, None
 
     def set_session(self, session: Session):
         self.close()
@@ -149,6 +150,8 @@ class MultiviewController(QObject):
         s = self.session
         if not s or not s.solved:
             return None
+        if s.template == "kick":
+            return "kick"
         if s.template in ("cycling", "gait"):
             return s.template
         if s.template and s.template != "other":
@@ -166,10 +169,26 @@ class MultiviewController(QObject):
         return self._kind
 
     def activity(self):
-        """The cycles of what the session analyses (pedal strokes or strides, with their phases),
+        """The cycles of what the session analyses (pedal strokes, strides or kicks, with their phases),
         or None. Found again after every correction."""
         kind = self.activity_kind()
-        return self.cycling() if kind == "cycling" else self.gait() if kind == "gait" else None
+        return self.kick() if kind == "kick" else self.cycling() if kind == "cycling" else self.gait() if kind == "gait" else None
+
+    def kick(self):
+        """Phases of the soccer kick motion, or None when not available."""
+        s = self.session
+        if not s or not s.solved:
+            return None
+        key = (id(s), s.revision)
+        if getattr(self, "_kick_key", None) != key:
+            from openkick.multiview.kick import analyse
+            try:
+                dom = getattr(s.subject, "dominant", "right") if getattr(s, "subject", None) else "right"
+                self._kick = analyse(s.X, s.t, dominant=dom)
+            except Exception:  # noqa: BLE001
+                self._kick = None
+            self._kick_key = key
+        return self._kick
 
     def template_result(self):
         """The template's angles in 3D (a session made for any template but cycling and gait)."""
@@ -1179,6 +1198,9 @@ def show_gait_report(ctl: "MultiviewController", parent: QWidget):
     """Every table of the analysis of what the session shows (pedalling or walking), in the dialog
     the plugins use."""
     from openkick.ui.dialogs import PluginResultDialog
+    if ctl.session is not None and ctl.session.metric_preview:
+        QMessageBox.information(parent, APP_NAME, MultiviewWindow._metric_hint(ctl.session))
+        return
     if ctl.activity_kind() == "template":
         res = ctl.template_result()
         if res:
@@ -1186,13 +1208,13 @@ def show_gait_report(ctl: "MultiviewController", parent: QWidget):
         return
     g = ctl.activity()
     if g:
-        title = tr("Pedal stroke analysis in 3D") if ctl.activity_kind() == "cycling" else tr("Gait analysis")
+        title = tr("Soccer kick analysis in 3D") if ctl.activity_kind() == "kick" else tr("Pedal stroke analysis in 3D") if ctl.activity_kind() == "cycling" else tr("Gait analysis")
         PluginResultDialog(title, g.result, parent).exec()
 
 
 def report_label(ctl) -> str:
     kind = ctl.activity_kind()
-    return (tr("See the pedal stroke analysis") if kind == "cycling" else tr("See the angles in 3D") if kind == "template"
+    return (tr("See the kick analysis") if kind == "kick" else tr("See the pedal stroke analysis") if kind == "cycling" else tr("See the angles in 3D") if kind == "template"
             else tr("See the gait analysis"))
 
 
@@ -1382,7 +1404,7 @@ class ErrorTimeline(QWidget):
         now = int(rows[max(0, min(cells["current"], len(rows) - 1))])
         p.setPen(QColor(theme.TEXT))
         p.setFont(theme.font(12, 500))
-        cycles = tr("Strokes") if self.ctl.activity_kind() == "cycling" else tr("Strides")
+        cycles = tr("Kick") if self.ctl.activity_kind() == "kick" else tr("Strokes") if self.ctl.activity_kind() == "cycling" else tr("Strides")
         for lane, text in (("strides", cycles), ("phases", tr("Phases"))):
             band = lanes[lane]
             p.drawText(QRectF(14, band.y(), GAIT_LABELS_W - 8, band.height()), Qt.AlignVCenter | Qt.AlignLeft, text)
@@ -1477,9 +1499,13 @@ class BuildWorker(QThread):
     done = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, videos: list, height_m: float, mode: str):
+    def __init__(self, videos: list, height_m: float, mode: str, calibration="legacy", profiles=None,
+                 level_camera=False):
         super().__init__()
         self.args = (list(videos), height_m, mode)
+        self.calibration = calibration
+        self.profiles = profiles
+        self.level_camera = level_camera
         self._stop = False
         self._last = 0.0
 
@@ -1489,7 +1515,9 @@ class BuildWorker(QThread):
     def run(self):
         from openkick.multiview.build import build
         try:
-            self.done.emit(build(*self.args, progress=self._progress, cancelled=lambda: self._stop))
+            self.done.emit(build(*self.args, progress=self._progress, cancelled=lambda: self._stop,
+                                 calibration_mode=self.calibration, profiles=self.profiles,
+                                 level_camera=self.level_camera))
         except Exception as e:  # noqa: BLE001 - reported to the user
             self.failed.emit(str(e))
 
@@ -1525,7 +1553,8 @@ def _preview(rgb: np.ndarray, xy: np.ndarray, W: int = 524, H: int = 295) -> QIm
 class BuildDialog(QDialog):
     """Runs the automatic first attempt with a live preview."""
 
-    def __init__(self, videos: list, height_m: float, mode: str, parent=None):
+    def __init__(self, videos: list, height_m: float, mode: str, parent=None, *, calibration="legacy",
+                 profiles=None, level_camera=False):
         super().__init__(parent)
         from openkick.multiview.build import steps
         from openkick.ui.processing import StepRow
@@ -1570,7 +1599,7 @@ class BuildDialog(QDialog):
         self.cancel_btn.clicked.connect(self._cancel)
         foot.addWidget(self.cancel_btn)
         lay.addLayout(foot)
-        self.worker = BuildWorker(videos, height_m, mode)
+        self.worker = BuildWorker(videos, height_m, mode, calibration, profiles, level_camera)
         self.worker.progress.connect(self._progress)
         self.worker.done.connect(self._done)
         self.worker.failed.connect(self._failed)
@@ -1802,7 +1831,7 @@ class VideoPicker(QFrame):
 
 
 class SetupPage(QWidget):
-    start = Signal(list, float, str)
+    start = Signal(list, float, str, str, object, bool)
     openSession = Signal()
     openFile = Signal(str)            # a saved session dropped on the page
     closeRequested = Signal()
@@ -1832,9 +1861,8 @@ class SetupPage(QWidget):
         title.setFont(theme.display(30))
         title.setAlignment(Qt.AlignCenter)
         col.addWidget(title)
-        intro = QLabel(tr("Record the same movement with two or more cameras at the same time, from different angles "
-                          "(for example from the side and from the front). Nothing has to be calibrated: "
-                          "OpenKick finds where the cameras were from the body itself."))
+        intro = QLabel(tr("Record at the same time with fixed phones and use 1× throughout. Put one phone to the side of the "
+                          "movement and the other 45–120° away from it, not facing it, with the full body in view."))
         intro.setWordWrap(True)
         intro.setAlignment(Qt.AlignCenter)
         intro.setStyleSheet(f"color: {theme.MUTED};")
@@ -1862,6 +1890,19 @@ class SetupPage(QWidget):
         opts.addWidget(self.mode)
         opts.addStretch(1)
         col.addLayout(opts)
+        calibration = QHBoxLayout()
+        calibration.addStretch(1)
+        calibration.addWidget(QLabel(tr("Camera calibration")))
+        self.calibration = QComboBox()
+        self.calibration.addItem(tr("From the body (standard)"), "legacy")
+        self.calibration.addItem(tr("Automatic from the scene (preview)"), "auto")
+        self.calibration.addItem(tr("Use camera profiles…"), "profile")
+        self.calibration.currentIndexChanged.connect(self._refresh)
+        calibration.addWidget(self.calibration)
+        self.level_camera = QCheckBox(tr("Correct camera tilt"))
+        calibration.addWidget(self.level_camera)
+        calibration.addStretch(1)
+        col.addLayout(calibration)
         more = QHBoxLayout()
         more.setSpacing(10)
         more.addStretch(1)
@@ -1929,8 +1970,10 @@ class SetupPage(QWidget):
             self.warn.setText(tr("This tool needs extra components that are not installed: {names}. "
                                  "Install them with:  pip install {names}", names=" ".join(miss)))
         n = len(self.picker.paths)
-        self.go.setEnabled(not miss and n >= 2)
-        self.go.setToolTip("" if n >= 2 else tr("Add at least two videos"))
+        two_only = self.calibration.currentData() != "legacy"
+        self.go.setEnabled(not miss and (n == 2 if two_only else n >= 2))
+        hint = tr("Scene calibration uses exactly two videos.") if two_only and n != 2 else ""
+        self.go.setToolTip(hint or ("" if n >= 2 else tr("Add at least two videos")))
 
     def showEvent(self, e):
         super().showEvent(e)
@@ -1973,7 +2016,21 @@ class SetupPage(QWidget):
         QSettings().setValue("multiview/height_cm", self.height.value())
         QSettings().setValue("multiview/activity", self.activity.currentData())
         self.subject.height_m = self.height.value() / 100
-        self.start.emit(list(self.picker.paths), self.height.value() / 100, self.mode.currentData())
+        videos = list(self.picker.paths)
+        calibration = self.calibration.currentData()
+        profiles = None
+        if calibration == "profile":
+            from openkick.ui.camera_profiles import CameraProfileDialog
+            try:
+                dialog = CameraProfileDialog(videos, self)
+            except (ValueError, OSError) as error:
+                QMessageBox.warning(self, APP_NAME, str(error))
+                return
+            if not dialog.exec():
+                return
+            profiles = dialog.profiles
+        self.start.emit(videos, self.height.value() / 100, self.mode.currentData(), calibration, profiles,
+                        self.level_camera.isChecked())
 
     def dragEnterEvent(self, e):
         self.picker.dragEnterEvent(e)
@@ -2296,6 +2353,9 @@ class SidePanel(QWidget):
         self.rows["legs"].setText(f"{num(q['legs_variation'], 0)} %")
         self.rows["done"].setText(f"{num(100 * q['reconstructed'], 0)} %")
         self.rows["cams"].setText(f"{num(s.scale * max(float(np.linalg.norm(t)) for _, t in s.cams), 1)} m")
+        if s.metric_preview:
+            for key in ("mismatch", "cams"):
+                self.rows[key].setText("—")
         bad = int((s.frame_error() > PROBLEM_CM).sum())
         if q["problems"]:
             self.todo.setText(tr("{n} points in {f} frames worth checking: the videos disagree, a bone changes "
@@ -2313,20 +2373,27 @@ class SidePanel(QWidget):
     def refresh_gait(self):
         from openkick.core import cycling as CC
         from openkick.core import gait as GC
+        if self.ctl.session is not None and self.ctl.session.metric_preview:
+            self.gait_title.hide()
+            self.gait_card.hide()
+            return
         g = self.ctl.activity()
-        cycling = self.ctl.activity_kind() == "cycling"
-        if self.ctl.activity_kind() == "template":           # any other template: its angles now
+        kind = self.ctl.activity_kind()
+        cycling = kind == "cycling"
+        kick = kind == "kick"
+        if kind == "template":           # any other template: its angles now
             self._refresh_template()
             return
         self.gait_title.setVisible(g is not None)
         self.gait_card.setVisible(g is not None)
         if g is None:
             return
-        self.gait_title.setText(tr("Cycling") if cycling else tr("Gait"))
+        self.gait_title.setText(tr("Soccer Kick") if kick else tr("Cycling") if cycling else tr("Gait"))
         self.gait_btn.setText(report_label(self.ctl))
-        self.gait_btn.setToolTip(tr("Every pedal stroke, both legs and how they vary") if cycling else
+        self.gait_btn.setToolTip(tr("Soccer kick phases, ball impact and kinematic measures") if kick else
+                                 tr("Every pedal stroke, both legs and how they vary") if cycling else
                                  tr("Every stride, left against right, and how the recording was checked"))
-        for rows, show in ((self.gait_rows, not cycling), (self.cycling_rows, cycling)):
+        for rows, show in ((self.gait_rows, not cycling and not kick), (self.cycling_rows, cycling)):
             for val in rows.values():
                 val.setVisible(show)
                 val.name_label.setVisible(show)
@@ -2336,9 +2403,14 @@ class SidePanel(QWidget):
         if ph and sub:
             self.gait_now.setText(f"{ph.name} · {sub.name} ({num(t[sub.start] - t[0], 2)}–{num(t[sub.end] - t[0], 2)} s)")
             self.gait_now.setStyleSheet(f"font-weight: 600; color: {sub.color};")
+        elif ph:
+            self.gait_now.setText(f"{ph.name} ({num(t[ph.start] - t[0], 2)}–{num(t[ph.end] - t[0], 2)} s)")
+            self.gait_now.setStyleSheet(f"font-weight: 600; color: {ph.color};")
         else:
-            self.gait_now.setText(tr("Outside the strokes") if cycling else tr("Outside the strides"))
+            self.gait_now.setText(tr("Outside the kick") if kick else tr("Outside the strokes") if cycling else tr("Outside the strides"))
             self.gait_now.setStyleSheet(f"font-weight: 600; color: {theme.MUTED};")
+        if kick:
+            return
         if cycling:
             for key, val in self.cycling_rows.items():
                 mid, sd = CC.typical(s.get(key) for s in g.strokes)
@@ -2545,6 +2617,9 @@ class SidePanel(QWidget):
         self.ctl.recompute()
 
     def _recalibrate(self):
+        if "matches" in self.ctl.session.lens_calibration:
+            self.ctl.recompute(cameras=False)
+            return
         from PySide6.QtWidgets import QApplication
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
@@ -2558,7 +2633,11 @@ class SidePanel(QWidget):
         from PySide6.QtWidgets import QApplication
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            self.ctl.session.solve()
+            s = self.ctl.session
+            if "matches" in s.lens_calibration:
+                s.sync_scene()
+            else:
+                s.solve()
         except ValueError as e:
             QMessageBox.warning(self, APP_NAME, str(e))
         finally:
@@ -2944,6 +3023,11 @@ class MultiviewWindow(QMainWindow):
         split2.setSizes([560, 560, 330])
         self.pages.addWidget(split2)
         lay.addWidget(self.pages, 1)
+        self.camera_warning = QLabel()
+        self.camera_warning.setWordWrap(True)
+        self.camera_warning.setStyleSheet(f"background: {theme.WARN_BG}; color: {theme.WARN_TEXT}; padding: 6px 14px;")
+        self.camera_warning.hide()
+        lay.addWidget(self.camera_warning)
         # hint
         self.hint = QLabel()
         self.hint.setFixedHeight(30)
@@ -2985,8 +3069,9 @@ class MultiviewWindow(QMainWindow):
         return page
 
     # session
-    def build(self, videos: list, height_m: float, mode: str):
-        dlg = BuildDialog(videos, height_m, mode, self)
+    def build(self, videos: list, height_m: float, mode: str, calibration="legacy", profiles=None, level_camera=False):
+        dlg = BuildDialog(videos, height_m, mode, self, calibration=calibration, profiles=profiles,
+                          level_camera=level_camera)
         if dlg.exec() and dlg.session is not None:
             s = dlg.session
             from openkick.multiview.session import smoothing_for
@@ -3019,6 +3104,7 @@ class MultiviewWindow(QMainWindow):
         self.stop()
         self.grid.rebuild(len(session.views))
         self.ctl.set_session(session)
+        self.ghost_btn.setChecked(not session.metric_preview and not any(session.detector_roll_degrees))
         self.osim_version, self.osim_result = -1, None
         self.osim_view.set_scene(None, tr("The OpenSim model appears here."))
         self.osim_panel.set_state("none", detail=tr("It takes a few seconds."))
@@ -3031,6 +3117,27 @@ class MultiviewWindow(QMainWindow):
         self.hint.setText(tr("Drag any skeleton point onto the body where it is wrong. The white lines show the 3D result; "
                              "when the videos agree, they lie on the body in all of them.") if q["problems"] else
                           tr("Nothing to check. You can still drag any point to correct it."))
+        self.phase_btns[2].setEnabled(not session.metric_preview)
+        self.camera_warning.setVisible(session.metric_preview)
+        if session.metric_preview:
+            self.camera_warning.setText(self._metric_hint(session))
+
+    @staticmethod
+    def _metric_hint(session):
+        from openkick.multiview.camera_calibration import CAPTURE_GUIDANCE
+        if session.lens_calibration.get("source") == "estimated":
+            return tr("Experimental lens estimate. Distances and metric exports are unavailable in preview.")
+        if session.lens_calibration.get("source") == "profile":
+            return tr("Camera profile loaded. Scene calibration is shown as a preview.")
+        reason = session.lens_calibration.get("reason", "viewpoint")
+        return tr("We could not verify depth.") + " " + tr(CAPTURE_GUIDANCE.get(reason, CAPTURE_GUIDANCE["viewpoint"]))
+
+    def _allow_metric_export(self):
+        session = self.ctl.session
+        if session is not None and session.metric_preview:
+            QMessageBox.information(self, APP_NAME, self._metric_hint(session))
+            return False
+        return True
 
     def _focus_all(self):
         for cv in self.canvases:
@@ -3130,6 +3237,8 @@ class MultiviewWindow(QMainWindow):
 
     def export_report(self, fmt: str = "pdf"):
         """The report of the session in this format ("pdf", "txt" or "json")."""
+        if not self._allow_metric_export():
+            return
         s = self.ctl.session
         if not s or not s.solved:
             return
@@ -3152,6 +3261,8 @@ class MultiviewWindow(QMainWindow):
     def export_views(self) -> bool:
         """Every video of the session as a 2D analysis, with the 3D skeleton seen from its camera:
         for each, its project (.okick), CSV, PDF report and video with the skeleton, in one folder."""
+        if not self._allow_metric_export():
+            return False
         s = self.ctl.session
         if not s or not s.solved:
             return False
@@ -3227,6 +3338,8 @@ class MultiviewWindow(QMainWindow):
         return True
 
     def export_trc(self):
+        if not self._allow_metric_export():
+            return
         s = self.ctl.session
         if not s:
             return
@@ -3283,6 +3396,8 @@ class MultiviewWindow(QMainWindow):
         return data_dir() / "cache" / "multiview" / "opensim" / key
 
     def start_opensim(self):
+        if not self._allow_metric_export():
+            return
         s = self.ctl.session
         if not s or self.osim_worker:
             return
@@ -3339,6 +3454,8 @@ class MultiviewWindow(QMainWindow):
         self.osim_panel.set_state("ready" if self.osim_version == self.ctl.version else "stale", self.osim_result)
 
     def save_opensim_files(self):
+        if not self._allow_metric_export():
+            return
         res, s = self.osim_result, self.ctl.session
         if not res or not s:
             return

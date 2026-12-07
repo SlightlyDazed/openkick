@@ -39,8 +39,12 @@ def smoothing_for(template: str | None) -> float:
     return FAST_SMOOTH_HZ if template in FAST else SMOOTH_HZ
 #                            (only gross errors: against the laboratory, leaving out smaller disagreements
 #                            made the angles worse, because each camera sees a joint slightly differently)
+GAP_FRAMES = 3.0           # v2: a jump of more than this many frame times between two frames is a hole
+GAP_MIN_S = 0.05           # ... and never less than this (s)
+FRAGMENT_S = 0.25          # v2: frames cut off by a hole this close to the start or the end of a video are not used
+SYNC_SCAN = 3              # v2.1: the cameras are solved at the found offset and this many frames (1/60 s) either side
 MAX_VIEWS = 6
-FORMAT = 2
+FORMAT = 3
 I3, Z3 = np.eye(3), np.zeros(3)
 
 
@@ -48,7 +52,8 @@ class View:
     """One camera: its video, the detected keypoints and the user's corrections."""
 
     def __init__(self, meta: VideoMeta, t: np.ndarray, xy: np.ndarray, score: np.ndarray,
-                 motion: np.ndarray | None = None, K: np.ndarray | None = None):
+                 motion: np.ndarray | None = None, K: np.ndarray | None = None,
+                 distortion: np.ndarray | None = None):
         self.meta = meta
         self.t = np.asarray(t, float)
         self.raw_xy = np.asarray(xy, np.float32).copy()
@@ -58,6 +63,7 @@ class View:
         self.source = np.where(np.isfinite(self.xy).all(axis=2), SRC_AUTO, SRC_NONE).astype(np.uint8)
         self.motion = motion        # (n, 3, 3): pixels of frame i -> pixels of frame 0 (handheld camera)
         self.K = G.guess_intrinsics(meta.width, meta.height) if K is None else np.asarray(K, float)
+        self.distortion = np.asarray(distortion if distortion is not None else [], float)
 
     @property
     def frame_count(self) -> int:
@@ -93,12 +99,50 @@ class View:
         h = np.concatenate([pts, np.ones((*np.shape(pts)[:-1], 1))], axis=-1)
         return (h @ self.motion[frame].T)[..., :2]
 
+    def gaps(self) -> np.ndarray:
+        """(n-1,) True where the time to the next frame is a hole (frames missing), not one frame."""
+        if len(self.t) < 3:
+            return np.zeros(max(len(self.t) - 1, 0), bool)
+        dt = np.diff(self.t)
+        return dt > max(GAP_FRAMES * float(np.median(dt)), GAP_MIN_S)
+
+    def span(self) -> tuple[float, float]:
+        """First and last time worth using: a few frames cut off from the rest by a hole at the
+        start or the end of the video (left there by cutting a video at a key frame) are left out,
+        since nothing says where the body went in the hole."""
+        if len(self.t) < 3:
+            return (float(self.t[0]), float(self.t[-1])) if len(self.t) else (0.0, 0.0)
+        cuts = np.nonzero(self.gaps())[0]
+        first, last = 0, len(self.t) - 1
+        for c in cuts:                               # a hole near the start: begin after it
+            if self.t[c] - self.t[first] < FRAGMENT_S:
+                first = c + 1
+        for c in cuts[::-1]:                         # near the end: stop before it
+            if self.t[last] - self.t[c + 1] < FRAGMENT_S and c + 1 > first:
+                last = c
+        return float(self.t[first]), float(self.t[last])
+
     def valid(self) -> np.ndarray:
         fixed = np.isin(self.source, (SRC_MANUAL, SRC_SPREAD, SRC_FOLLOW, SRC_LEARNED))
         return np.isfinite(self.xy).all(axis=2) & ((self.score >= MIN_SCORE) | fixed)
 
     def manual(self) -> np.ndarray:
         return self.source == SRC_MANUAL
+
+    def pixels(self, normalized: np.ndarray) -> np.ndarray:
+        """Project normalized coordinates to pixels, preserving lens distortion."""
+        normalized = np.asarray(normalized, float)
+        if not self.distortion.any():
+            return normalized * self.K.diagonal()[:2] + self.K[:2, 2]
+        import cv2
+        flat = normalized.reshape(-1, 2)
+        valid = np.isfinite(flat).all(axis=1)
+        pixels = np.full(flat.shape, np.nan)
+        if valid.any():
+            points = np.column_stack((flat[valid], np.ones(valid.sum())))
+            projected, _ = cv2.projectPoints(points, Z3, Z3, self.K, self.distortion)
+            pixels[valid] = projected.reshape(-1, 2)
+        return pixels.reshape(normalized.shape)
 
     def body_px(self) -> float:
         """Typical height of the person in this video, in pixels."""
@@ -116,9 +160,11 @@ def observe(views: list, offsets: list, step: int = 1) -> dict:
     follow    (V, N, K) put there to follow a correction in another video: it agrees with the 3D
               by construction, so it has no say in where the cameras are (w is 0)"""
     a = views[0]
-    keep = np.ones(len(a.t), bool)
+    a0, a1 = a.span()
+    keep = (a.t >= a0 - 1e-9) & (a.t <= a1 + 1e-9)
     for v, off in zip(views[1:], offsets[1:]):
-        keep &= (a.t >= v.t[0] + off - 1e-9) & (a.t <= v.t[-1] + off + 1e-9)
+        v0, v1 = v.span()
+        keep &= (a.t >= v0 + off - 1e-9) & (a.t <= v1 + off + 1e-9)
     rows = np.nonzero(keep)[0][::step]
     t = a.t[rows]
     V, n, k = len(views), len(t), a.xy.shape[1]
@@ -134,6 +180,10 @@ def observe(views: list, offsets: list, step: int = 1) -> dict:
             s_all, v_all, m_all = v.stable(), v.valid(), v.manual()
             tv = v.t + off
             near = np.abs(tv[None, :] - t[:, None]).argmin(axis=1) if n else np.zeros(0, int)
+            # v2: a time that falls in a hole of this video is not filled with a straight line
+            nxt = np.clip(np.searchsorted(tv, t), 1, max(len(tv) - 1, 1))
+            g = v.gaps()
+            in_hole = g[nxt - 1] if len(g) else np.zeros(n, bool)
             s = np.full((n, k, 2), np.nan)
             for j in range(k):
                 good = v_all[:, j]
@@ -141,12 +191,12 @@ def observe(views: list, offsets: list, step: int = 1) -> dict:
                     continue
                 for c in range(2):
                     s[:, j, c] = np.interp(t, tv[good], s_all[good, j, c])
-                ok[i, :, j] = np.interp(t, tv, good.astype(float)) > 0.5
+                ok[i, :, j] = (np.interp(t, tv, good.astype(float)) > 0.5) & ~in_hole
                 w[i, :, j] = np.interp(t, tv[good], v.score[good, j])
                 man[i, :, j] = m_all[near, j]
                 fol[i, :, j] = v.source[near, j] == SRC_FOLLOW
         w[i] = np.where(fol[i], 0.0, np.where(man[i], 1.0, w[i]))
-        N[i] = np.where(ok[i][..., None], G.normalize(s, v.K), np.nan)
+        N[i] = np.where(ok[i][..., None], G.normalize(s, v.K, v.distortion), np.nan)
     return {"rows": rows, "t": t, "n": N, "ok": ok, "w": w, "manual": man, "follow": fol}
 
 
@@ -214,6 +264,7 @@ class Pair:
                 progress(i + 1, len(offsets))
         # the body's vertical movement breaks ties between offsets that fit equally well
         motion, _ = G.sync_offset(a.t, a.stable(), b.t, b.stable(), max_s=max(abs(lo), abs(hi)))
+        self.motion_offset = float(motion)
         best = float(scores.max())
         good = np.nonzero(scores >= 0.9 * best)[0]
         if best < 0.25:
@@ -288,10 +339,45 @@ class Pair:
             best = steady if spread[id(steady)] < (1 - BONES_MARGIN) * spread[id(top)] else top
         self.R, self.d, self.rms, self.agreement = best
 
+    def calibrate_near_sync(self):
+        """v2.1: the offset found from the movement can be a few frames off, and in a fast movement
+        (walking) a wrong offset leads the calibration to a false geometry that refine_offset can no
+        longer get out of. So the cameras are solved at the offsets around it (±SYNC_SCAN frames), and
+        the geometry whose bones keep their length best wins, among those that fit about as well as
+        the best one."""
+        base = self.offset
+        # only around the offset found: in walking the body's rise and fall repeats every step, and
+        # trying the offset it suggests picked one a whole step off (544 ms) with steady bones
+        cands = [base + k / 60 for k in range(-SYNC_SCAN, SYNC_SCAN + 1)]
+        found = []
+        for off in cands:
+            self.offset, self.R, self.d = float(off), None, None
+            try:
+                self.calibrate(warm=False)
+            except ValueError:
+                continue
+            if not (np.isfinite(self.rms) and np.isfinite(self.agreement)):
+                continue
+            o = self.observe(self.offset)
+            sample = max(1, int(round(len(o["rows"]) / 150)))
+            spread = G.bone_spread(G.triangulate(o["na"][::sample], o["nb"][::sample], I3, Z3, self.R, self.d))
+            found.append((spread, self.offset, self.R, self.d, self.rms, self.agreement))
+        if not found:
+            self.offset, self.R, self.d = base, None, None
+            self.calibrate(warm=False)
+            return
+        best_rms = min(f[4] for f in found)
+        most = max(f[5] for f in found)
+        fits = [f for f in found if f[4] <= 1.5 * best_rms + 0.5 and f[5] >= 0.5 * most] or found
+        _, self.offset, self.R, self.d, self.rms, self.agreement = min(fits, key=lambda f: f[0])
+
     def solve(self, progress=None):
         self.R = self.d = None
         self.synchronize(progress=progress)
-        self.calibrate(warm=False)
+        if self.by_sound:
+            self.calibrate(warm=False)
+        else:
+            self.calibrate_near_sync()
         for _ in range(2):
             before = self.offset
             self.refine_offset()
@@ -378,6 +464,8 @@ class Session:
         self.jump_cm = np.zeros((0, 26))     # how far each point jumps away from its neighbours in time
         self.issue_cm = np.zeros((0, 26))    # the largest of the three: what is worth checking
         self.scale = 1.0
+        self.lens_calibration = {"source": "legacy"}
+        self.detector_roll_degrees = []
 
     # two-camera shorthands
     @property
@@ -418,9 +506,11 @@ class Session:
     def grid(self, offsets: list):
         """Frames of the first view inside the time span common to all views, and their times."""
         a = self.views[0]
-        keep = np.ones(len(a.t), bool)
+        a0, a1 = a.span()
+        keep = (a.t >= a0 - 1e-9) & (a.t <= a1 + 1e-9)
         for v, off in zip(self.views[1:], offsets[1:]):
-            keep &= (a.t >= v.t[0] + off - 1e-9) & (a.t <= v.t[-1] + off + 1e-9)
+            v0, v1 = v.span()
+            keep &= (a.t >= v0 + off - 1e-9) & (a.t <= v1 + off + 1e-9)
         rows = np.nonzero(keep)[0]
         return rows, a.t[rows]
 
@@ -437,6 +527,8 @@ class Session:
         Every video is first matched with the first one; with three or more, the cameras are
         then put on one common scale and adjusted together."""
         V = len(self.views)
+        if "matches" in self.lens_calibration:
+            self.lens_calibration = {"source": "unverified", "reason": "viewpoint"}
         self.cams = None
         pairs = []
         for i in range(1, V):
@@ -462,6 +554,31 @@ class Session:
             self._refine()
             self._refine(max_nfev=20)          # again, now that more points agree with the cameras
         self.update(recalibrate=False)
+
+    def use_scene_calibration(self, result, source: str, offsets=None, profile_names=()):
+        """Use the scene pose and the existing temporal alignment and 3D processing."""
+        for view, matrix, dist in zip(self.views, result.matrices, result.distortion):
+            view.K, view.distortion = matrix.copy(), dist.copy()
+        self.base = 1
+        self.cams = [(I3, Z3), (result.rotation, result.translation)]
+        if offsets is None:
+            self.sync_scene()
+        else:
+            self.offsets = list(offsets)
+        self.update(recalibrate=False)
+        self.lens_calibration = {"source": source, "matches": result.matches,
+                                 "parallax_deg": result.parallax_deg, "profiles": list(profile_names)}
+
+    def sync_scene(self):
+        pair = Pair(*self.views)
+        pair.synchronize()
+        pair.R, pair.d = self.cams[1]
+        pair.refine_offset()
+        self.offsets = [0., pair.offset]
+
+    @property
+    def metric_preview(self) -> bool:
+        return self.lens_calibration["source"] != "legacy"
 
     def _sample(self, frames: int = 150) -> dict:
         o = observe(self.views, self.offsets)
@@ -517,7 +634,7 @@ class Session:
         """Recompute the 3D points after a correction (and, optionally, the cameras)."""
         if self.offsets is None:
             return
-        if recalibrate or self.cams is None:
+        if self.cams is None or (recalibrate and "matches" not in self.lens_calibration):
             try:
                 self.calibrate(warm=self.cams is not None)
             except ValueError:
@@ -665,7 +782,7 @@ class Session:
         """3D points (metres, (..., 3)) seen in `view`'s video frame of `row` (pixels)."""
         v = self.views[view]
         n = G.reproject(np.asarray(P, float) / self.scale, *self.cams[view])
-        px = n * np.array([v.K[0, 0], v.K[1, 1]]) + v.K[:2, 2]
+        px = v.pixels(n)
         return v.to_frame(self.frame_of(view, row), np.atleast_2d(px)).reshape(np.shape(px))
 
     # ── bone lengths ───────────────────────────────────────
@@ -737,7 +854,7 @@ class Session:
         """The 3D skeleton of `row` drawn back on `view`'s video frame (pixels), (26, 2)."""
         v = self.views[view]
         n = G.reproject(self.X[row] / self.scale, *self.cams[view])
-        px = n * np.array([v.K[0, 0], v.K[1, 1]]) + v.K[:2, 2]
+        px = v.pixels(n)
         return v.to_frame(self.frame_of(view, row), px)
 
     def epipolar_line(self, view: int, row: int, joint: int, other: int | None = None):
@@ -748,7 +865,7 @@ class Session:
         p = v.xy[f, joint].astype(float)
         if not np.isfinite(p).all() or self.cams is None:
             return None
-        n = G.normalize(v.from_frame(f, p[None])[0], v.K)
+        n = G.normalize(v.from_frame(f, p[None])[0], v.K, v.distortion)
         (Rv, tv), (Ro, to) = self.cams[view], self.cams[other]
         unit = np.linalg.norm(self.cams[self.base][1])
         depths = np.geomspace(0.02, 40.0, 60)[:, None] * unit
@@ -757,7 +874,7 @@ class Session:
         cam = cam[cam[:, 2] > 1e-3 * unit]                      # the part in front of the other camera
         if len(cam) < 2:
             return None
-        px = cam[[0, -1], :2] / cam[[0, -1], 2:3] * np.array([o.K[0, 0], o.K[1, 1]]) + o.K[:2, 2]
+        px = o.pixels(cam[[0, -1], :2] / cam[[0, -1], 2:3])
         px = o.to_frame(self.frame_of(other, row), px)
         return px[0], px[1]
 
@@ -953,7 +1070,7 @@ class Session:
             else:
                 return None
             hard = any(self.views[u].source[i, joint] in (SRC_MANUAL, SRC_SPREAD, SRC_LEARNED) for i in around)
-            return G.normalize(px, self.views[u].K), hard, float(self.views[u].score[near, joint])
+            return G.normalize(px, self.views[u].K, self.views[u].distortion), hard, float(self.views[u].score[near, joint])
 
         def corrected_point(tau: float):
             """The corrected 3D point at time tau (camera units), or None where the correction does not reach."""
@@ -1305,16 +1422,19 @@ class Session:
             except ValueError:
                 d["relative"] = None
             videos.append(d)
-        meta = {"format": FORMAT, "height_m": self.height_m, "offsets": self.offsets, "base": self.base, "videos": videos,
+        fmt = FORMAT if self.lens_calibration["source"] != "legacy" or any(v.distortion.any() for v in self.views) else 2
+        meta = {"format": fmt, "height_m": self.height_m, "offsets": self.offsets, "base": self.base, "videos": videos,
                 "template": self.template, "subject": self.subject.to_dict() if self.subject else {},
                 "smooth_hz": self.smooth_hz, "feet": self.feet, "report_notes": self.report_notes,
+                "lens_calibration": self.lens_calibration,
+                "detector_roll_degrees": self.detector_roll_degrees,
                 "report_evaluator": self.report_evaluator,
                 "reviewed": sorted([int(f), int(j)] for f, j in self.reviewed),
                 "cams": None if self.cams is None else [[np.asarray(R).tolist(), np.asarray(t).tolist()] for R, t in self.cams]}
         arrays = {"meta": np.array(json.dumps(meta))}
         for i, v in enumerate(self.views):
             arrays.update({f"t{i}": v.t, f"raw_xy{i}": v.raw_xy, f"raw_score{i}": v.raw_score, f"xy{i}": v.xy,
-                           f"score{i}": v.score, f"source{i}": v.source, f"K{i}": v.K})
+                           f"score{i}": v.score, f"source{i}": v.source, f"K{i}": v.K, f"dist{i}": v.distortion})
             if v.motion is not None:
                 arrays[f"motion{i}"] = v.motion
         tmp = path.with_name(path.name + ".tmp")           # never leave a half-written session behind
@@ -1365,10 +1485,12 @@ class Session:
             vm = dict(vm, path=str(where))
             vm.pop("relative", None)
             v = View(VideoMeta.from_dict(vm), z[f"t{i}"], z[f"raw_xy{i}"], z[f"raw_score{i}"],
-                     z[f"motion{i}"] if f"motion{i}" in z else None, z[f"K{i}"])
+                     z[f"motion{i}"] if f"motion{i}" in z else None, z[f"K{i}"], z.get(f"dist{i}"))
             v.xy, v.score, v.source = z[f"xy{i}"].copy(), z[f"score{i}"].copy(), z[f"source{i}"].copy()
             views.append(v)
         s = cls(views, meta["height_m"])
+        s.lens_calibration = meta.get("lens_calibration") or {"source": "legacy"}
+        s.detector_roll_degrees = list(meta.get("detector_roll_degrees") or [])
         from openkick.core.subject import Subject
         s.template = meta.get("template")
         s.subject = Subject.from_dict(meta.get("subject")) if meta.get("subject") else Subject(height_m=s.height_m)

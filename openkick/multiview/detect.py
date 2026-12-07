@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Callable
+from zipfile import BadZipFile
 
 import numpy as np
 
@@ -23,18 +25,25 @@ def cache_file(meta: VideoMeta, kind: str) -> Path:
 
 
 def detect(meta: VideoMeta, mode: str = "balanced", progress: Callable | None = None,
-           cancelled: Callable[[], bool] | None = None, use_cache: bool = True):
+           cancelled: Callable[[], bool] | None = None, use_cache: bool = True, *, roll_degrees: float = 0.):
     """times (n,), keypoints (n, 26, 2) in pixels and confidence (n, 26) of the main person.
     `progress(i, n, rgb, xy)` is called for every frame. Returns None if cancelled."""
-    cache = cache_file(meta, f"pose26-{mode}")
+    variant = f"-roll-v1-{roll_degrees:.1f}" if roll_degrees else ""
+    cache = cache_file(meta, f"pose26-{mode}{variant}")
     n = meta.frame_count
     t = np.array([meta.time_of(i) for i in range(n)])
     if use_cache and cache.exists():
-        z = np.load(cache)
-        if len(z["xy"]) == n:
-            return t, z["xy"], z["score"]
+        try:
+            with np.load(cache) as z:
+                if len(z["xy"]) == n:
+                    return t, z["xy"], z["score"]
+        except (OSError, ValueError, KeyError, BadZipFile):
+            pass
     import cv2
     from rtmlib import BodyWithFeet, PoseTracker
+    from openkick.multiview.orientation import expanded_rotation, transform_points
+    forward, size = expanded_rotation(meta.width, meta.height, roll_degrees) if roll_degrees else (None, None)
+    inverse = cv2.invertAffineTransform(forward) if forward is not None else None
     model = PoseTracker(BodyWithFeet, det_frequency=10, tracking=False, mode=mode, backend="onnxruntime",
                         device="cpu", to_openpose=False)
     xy = np.full((n, 26, 2), np.nan, np.float32)
@@ -43,18 +52,30 @@ def detect(meta: VideoMeta, mode: str = "balanced", progress: Callable | None = 
     for i, rgb in iter_frames(meta):
         if cancelled and cancelled():
             return None
-        k, s = model(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+        oriented = cv2.warpAffine(rgb, forward, size) if forward is not None else rgb
+        k, s = model(cv2.cvtColor(oriented, cv2.COLOR_RGB2BGR))
         if k is not None and len(k):
             k, s = np.asarray(k), np.asarray(s)
             c = k[:, [11, 12]].mean(axis=1)
             # the athlete: the tallest person at first, then whoever is closest to where they were
             j = int(np.argmax(np.ptp(k[:, :, 1], axis=1))) if prev is None else int(np.argmin(np.linalg.norm(c - prev, axis=1)))
             prev = c[j]
-            xy[i], score[i] = k[j], s[j]
+            points = k[j]
+            if inverse is not None:
+                points = transform_points(points, inverse)
+            xy[i], score[i] = points, s[j]
         if progress:
             progress(i, n, rgb, xy[i])
-    cache.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(cache, xy=xy, score=score)
+    if use_cache:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=cache.parent, suffix=".npz", delete=False) as out:
+            temporary = Path(out.name)
+            try:
+                np.savez_compressed(out, xy=xy, score=score)
+                out.close()
+                temporary.replace(cache)
+            finally:
+                temporary.unlink(missing_ok=True)
     return t, xy, score
 
 

@@ -221,6 +221,11 @@ class CompareWindow(QMainWindow):
             b.setToolTip(tip)
             b.clicked.connect(slot)
             bar.addWidget(b)
+        video = QPushButton(icons.icon("video", theme.TEXT, 16), " " + tr("Comparison video…"))
+        video.setToolTip(tr("The first two analyses (3D sessions of pedalling) side by side from their side cameras, "
+                            "stroke against stroke, with the angles and notes over the pictures; exported as MP4"))
+        video.clicked.connect(self.comparison_video)
+        bar.addWidget(video)
         from openkick.ui.report import report_menu
         report = QPushButton(tr("Report") + "  ▾")
         report.setToolTip(tr("Make the report of the comparison: PDF, plain text or JSON (the numbers, for research)"))
@@ -450,6 +455,28 @@ class CompareWindow(QMainWindow):
                 w.writerow(t.columns)
                 w.writerows(t.rows)
                 w.writerow([])
+
+    def comparison_video(self):
+        """The video of the first two analyses, side by side, with their notes."""
+        pair = [i for i in self.items if i.kind == "3D"][:2]
+        if len(pair) < 2:
+            QMessageBox.information(self, tr("Comparison video…"),
+                                    tr("Add two 3D sessions of pedalling: the first one is the reference."))
+            return
+        from PySide6.QtWidgets import QApplication
+
+        from openkick.multiview.session import Session
+        from openkick.ui.paired_video import PairedVideoDialog
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            sessions = [Session.load(i.path) for i in pair]
+            dlg = PairedVideoDialog(sessions[0], sessions[1], pair[0].label, pair[1].label, self)
+        except Exception as e:  # noqa: BLE001 - a missing video or no pedal strokes: said plainly
+            QApplication.restoreOverrideCursor()
+            QMessageBox.warning(self, tr("Comparison video…"), tr("The video cannot be made:\n{error}", error=str(e)))
+            return
+        QApplication.restoreOverrideCursor()
+        dlg.exec()
 
     def edit_notes(self):
         from openkick.ui.report import NotesDialog

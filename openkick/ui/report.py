@@ -365,6 +365,10 @@ def _representative_row(ctl) -> int:
         g = ctl.gait()
         if g is not None and g.phases:
             return int(g.phases[len(g.phases) // 2].start)
+    if kind == "kick" and hasattr(ctl, "kick"):
+        k = ctl.kick()
+        if k is not None and "BI" in getattr(k, "events", {}):
+            return int(k.events["BI"])
     return s.frame_count // 2
 
 
@@ -375,6 +379,17 @@ def _activity(ctl):
     name = s.path.stem if s.path else tr("3D session")
     obj = ctl.cycling() if kind == "cycling" else ctl.gait() if kind == "gait" else None
     res = obj.result if obj is not None else ctl.template_result() if kind == "template" else None
+    if kind == "kick":                 # the template's 3D angles, then what the kick analysis adds
+        from openkick.core import templates
+        from openkick.multiview.template3d import report as angles_report
+        from openkick.plugins import Result
+        obj = ctl.kick() if hasattr(ctl, "kick") else None
+        tpl = templates.find(s.template)
+        base = angles_report(s.X, s.t, tpl) if tpl else None
+        extra = obj.result if obj is not None and obj.result is not None else None
+        res = Result(title=(extra or base).title if (extra or base) else "",
+                     summary=(base.summary if base else "") + ("\n" + extra.summary if extra and extra.summary else ""),
+                     tables=(base.tables if base else []) + (extra.tables if extra else []))
     item = K.from_session(s, str(s.path or ""), name, kind) if kind in ("cycling", "gait") else None
     return kind, obj, res, item
 
@@ -394,13 +409,13 @@ def session_report(window, path: str, evaluator: str = "", notes: str = "", appe
     s = ctl.session
     kind, obj, res, item = _activity(ctl)
     if path.lower().endswith(".json"):
-        found = _template_angles(s) if kind == "template" else None
+        found = _template_angles(s) if kind in ("template", "kick") else None
         frames = None
         if series:
             frames = {"t_s": s.t - s.t[0]}
             if kind == "cycling" and obj is not None:
                 frames.update({side: obj.series[side] for side in ("left", "right") if obj.series.get(side)})
-            elif kind == "template":
+            elif kind in ("template", "kick"):
                 frames.update(dict(found))
         data = D.session(s, kind, obj, res, item, evaluator, notes, anonymous, frames, found)
         Path(path).write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -415,7 +430,8 @@ def session_document(window, kind, res, item, evaluator, notes, appendix, pictur
     s = ctl.session
     name = s.path.stem if s.path else tr("3D session")
     r = Report(f"{tr('3D analysis')} · {name}")
-    what = {"cycling": tr("Cycling"), "gait": tr("Gait"), "template": tr("Template angles")}.get(kind, tr("3D reconstruction"))
+    what = {"cycling": tr("Cycling"), "gait": tr("Gait"), "template": tr("Template angles"),
+            "kick": tr("Kick")}.get(kind, tr("3D reconstruction"))
     smooth = next((t for hz, t in SMOOTHING if abs(hz - (s.smooth_hz or 0.0)) < 1e-6), SMOOTHING[0][1])
     settings = [f"{tr('3D smoothing')}: {tr(smooth)}",
                 f"{tr('Feet')}: {tr(dict(FEET).get(s.feet or '', FEET[0][1]))}"]
@@ -734,7 +750,7 @@ def project_document(p, chart, appendix: bool = True, pictures: bool = True, ang
 
     # 5. the template's analysis
     later = []
-    if p.template in ("cycling", "gait"):
+    if p.template in ("cycling", "gait", "kick"):
         import importlib
         try:
             plugin = importlib.import_module(f"openkick.plugins.builtin.{p.template}").PLUGINS[0]
