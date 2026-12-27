@@ -202,8 +202,9 @@ For comparison, a single camera in 2D, in the same order of movements: knee 9.4 
 MediaPipe (8.8 / 9.9 / 7.8 / 4.4° with RTMPose balanced), hip 8.4 / 6.0 / 5.7 / 6.1°, ankle 20.4 / 19.1 /
 13.1 / 11.9°.
 
-- **Calibrating with the body matches checkerboard calibration** in all four movements: the difference
-  in the angles is 1° or less.
+- **In this OpenCap camera pair, calibrating with the body matches checkerboard calibration** in all four
+  movements: the difference in the angles is 1° or less. With frontal cameras, cameras too close together or
+  an unknown lens, the camera positions can be wrong even when the angles look fine.
 - **At the knee, two cameras measure clearly better than one:** 4.1–4.9° against 7.1–9.7° with MediaPipe.
   The 2D knee's under-flexion mostly disappears (bias −1.9° pooled).
 - **With two cameras the ankle becomes measurable** (4–7.5° against 12–20° with one).

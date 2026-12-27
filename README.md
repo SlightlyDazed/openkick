@@ -122,7 +122,7 @@ pooled, interval over participants; the Bland–Altman limits and ICC are in the
 Before 2 November 2026 these numbers were measured against angles built from the lab's skin markers,
 which sit 3–8 cm outside the joints.</sub>
 
-- ✅ Locating the cameras **from the body matches checkerboard calibration** (within 1°).
+- ✅ With one side and one oblique camera (OpenCap), locating the cameras **from the body gives angles within 1° of checkerboard calibration**. With frontal cameras, cameras too close together or an unknown lens it can fail; the 3D tool shows a placement hint, and a study of when it fails is in preparation.
 - ✅ In 3D the knee is the most reliable joint, and the ankle needs two cameras.
 - ⚠️ **In 2D the knee reads 4–9° less flexion than the lab** in squats, sit-to-stand and jumps (the side
   cameras of this dataset are 30–40° off a true side view); the hip is as good as the knee.
@@ -216,7 +216,7 @@ packaging/     PyInstaller spec and Inno Setup installer
 
 ## License
 
-Copyright © 2026 Gabriel Alexander Laurente ([@SlightlyDazed](https://github.com/SlightlyDazed)).
+Copyright © 2026 Gabriel A. Laurente Caldas ([@SlightlyDazed](https://github.com/SlightlyDazed)).
 Released under the [GNU GPL v3 or later](LICENSE).
 MediaPipe and rtmlib are Apache 2.0 (RTMPose's trained models are downloaded from OpenMMLab and are for
 non-commercial use); IBM Plex and Space Grotesk fonts are under the SIL Open Font License.
