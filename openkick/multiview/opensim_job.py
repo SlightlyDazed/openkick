@@ -2,6 +2,7 @@
 messages stay out of the way:
 
     python -m openkick.multiview.opensim_job <folder> <markers.trc> <height_m> [mass_kg]
+                                             [--lumbar off|legacy_v21|heading] [--share 0.5]
 
 Scales the skeleton model to the person, solves inverse kinematics (Pose2Sim) and "bakes" the
 result: where every bone and every marker of the model is in every frame. Writes
@@ -94,14 +95,21 @@ def bake(osim_path: Path, mot_path: Path, out: Path) -> dict:
 
 
 def main(argv=None) -> int:
-    argv = sys.argv[1:] if argv is None else argv
+    from openkick.multiview import lumbar
+    argv = list(sys.argv[1:] if argv is None else argv)
+    opts = {"--lumbar": lumbar.DEFAULT_MODE, "--share": str(lumbar.SHARE)}
+    for key in opts:
+        if key in argv:
+            i = argv.index(key)
+            opts[key] = argv[i + 1]
+            del argv[i:i + 2]
     folder, trc, height = Path(argv[0]), Path(argv[1]), float(argv[2])
     mass = float(argv[3]) if len(argv) > 3 else 70.0
     result = {"ok": False}
     try:
         from openkick.core.video import VideoMeta  # noqa: F401  (fail early if the package is not importable)
         from openkick.multiview.export import run_opensim
-        out = run_opensim(folder, trc, height, mass)
+        out = run_opensim(folder, trc, height, mass, lumbar_mode=opts["--lumbar"], lumbar_share=float(opts["--share"]))
         if not out["osim"] or not out["mot"]:
             raise RuntimeError("OpenSim did not produce a model")
         info = bake(out["osim"][0], out["mot"][0], folder / "model.npz")
@@ -113,7 +121,9 @@ def main(argv=None) -> int:
             cols = lines[i + 1].split("\t")
             a = np.array([ln.split("\t") for ln in lines[i + 2:] if ln.strip()], float)
             rms = float(np.mean(a[:, cols.index("marker_error_RMS")]) * 100)
-        result = {"ok": True, "osim": str(out["osim"][0]), "mot": str(out["mot"][0]), "trc": str(trc),
+        meta = out["dir"] / "lumbar.json"
+        lumbar_meta = json.loads(meta.read_text()) if meta.exists() else {}
+        result = {"ok": True, "lumbar": lumbar_meta, "osim": str(out["osim"][0]), "mot": str(out["mot"][0]), "trc": str(trc),
                   "baked": str(folder / "model.npz"), "marker_rms_cm": rms, **info}
     except Exception:  # noqa: BLE001 - reported to the window
         result = {"ok": False, "error": traceback.format_exc()}

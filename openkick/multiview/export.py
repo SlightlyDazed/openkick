@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 
 from openkick.multiview.geometry import IDX
+from openkick.multiview.lumbar import DEFAULT_MODE as LUMBAR_MODE, LUMBAR, SHARE as LUMBAR_SHARE, lumbar_target
 
 # Pose2Sim marker names for the HALPE-26 skeleton -> our point names
 MARKERS = {"Hip": "hip", "RHip": "right_hip", "RKnee": "right_knee", "RAnkle": "right_ankle", "RBigToe": "right_toe",
@@ -97,7 +98,8 @@ def export_trc(session, path: Path, rate: float | None = None, cutoff: float | N
     return {"frames": len(t), "rate": rate, "tilt_deg": info["tilt_deg"], "markers": len(MARKERS)}
 
 
-def run_opensim(project: Path, trc: Path, height_m: float, mass_kg: float = 70.0, augment: bool = False) -> dict:
+def run_opensim(project: Path, trc: Path, height_m: float, mass_kg: float = 70.0, augment: bool = False,
+                lumbar_mode: str = LUMBAR_MODE, lumbar_share: float = LUMBAR_SHARE) -> dict:
     """Scale the Pose2Sim skeleton model to the person and solve inverse kinematics.
     `augment` first adds anatomical markers predicted by a neural network (Stanford's marker
     augmenter, the one OpenCap uses), which tell OpenSim how the pelvis and the feet are turned.
@@ -126,16 +128,13 @@ def run_opensim(project: Path, trc: Path, height_m: float, mass_kg: float = 70.0
     kin = project / "kinematics"
     osims, mots = sorted(kin.glob("*.osim")), sorted(kin.glob("*.mot"))
     if not augment and osims and mots:     # measured only without the augmenter
-        bend_lumbar(osims[0], project / "pose-3d" / trc.name, mots[0], kin)
+        bend_lumbar(osims[0], project / "pose-3d" / trc.name, mots[0], kin, share=lumbar_share, mode=lumbar_mode)
     return {"osim": osims, "mot": mots, "dir": kin}
 
 
-# Part of the trunk's forward lean given to the lower back. Pose2Sim holds the lumbar joint at 0°,
-# so the whole lean ends up in the pelvis and the hip comes out too flexed. In the OpenCap lab
-# the lower back makes 47–66 % of the lean; 50 % brought the hip error from 9.3° to 6.9° (from
-# 10.6° to 8.5° on the participants that were not used to choose it). docs/VALIDATION.md
-LUMBAR_SHARE = 0.5
-LUMBAR = "L5_S1_Flex_Ext"
+# Part of the trunk's forward lean given to the lower back, and how the lean is measured:
+# openkick/multiview/lumbar.py (engine v2.3). Pose2Sim holds the lumbar joint at 0°, so the whole
+# lean ends up in the pelvis and the hip comes out too flexed. docs/VALIDATION.md
 
 
 def _read_mot(path: Path) -> tuple[list[str], np.ndarray]:
@@ -145,20 +144,22 @@ def _read_mot(path: Path) -> tuple[list[str], np.ndarray]:
     return cols, np.array([ln.split("\t") for ln in lines[i + 2:] if ln.strip()], float)
 
 
-def bend_lumbar(osim: Path, trc: Path, mot: Path, kin: Path, share: float = LUMBAR_SHARE) -> bool:
+def bend_lumbar(osim: Path, trc: Path, mot: Path, kin: Path, share: float = LUMBAR_SHARE,
+                mode: str = LUMBAR_MODE) -> bool:
     """Solve the inverse kinematics again, now asking the lower back to take `share` of the
-    trunk's lean (pelvis tilt + lumbar, measured from the most upright frames). Replaces `mot`
-    and the marker-error file. Returns False (and leaves Pose2Sim's result) if it cannot."""
+    trunk's lean (measured from the most upright frames; `mode`: see lumbar.py). Replaces `mot`
+    and the marker-error file and writes kin/lumbar.json. Returns False (and leaves Pose2Sim's
+    result) if it cannot or if mode is "off"."""
+    import json
+    cols, a = _read_mot(mot)
+    col = {c: a[:, k] for k, c in enumerate(cols)} if len(a) else {}
+    plan = lumbar_target(col, mode, share)
+    (Path(kin) / "lumbar.json").write_text(json.dumps(plan.meta, indent=1))
+    if plan.target is None:
+        return False
     import Pose2Sim
     from lxml import etree
-    cols, a = _read_mot(mot)
-    if not share or LUMBAR not in cols or "pelvis_tilt" not in cols or len(a) < 2:
-        return False
-    col = {c: a[:, k] for k, c in enumerate(cols)}
-    trunk = col["pelvis_tilt"] + col[LUMBAR]
-    hip = (col["hip_flexion_r"] + col["hip_flexion_l"]) / 2
-    upright = hip <= np.nanpercentile(hip, 10)
-    target = share * (trunk - np.nanmedian(trunk[upright]))
+    target = plan.target
     work = kin / "lumbar"
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir()
