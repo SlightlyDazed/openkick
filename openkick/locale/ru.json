@@ -1291,5 +1291,8 @@
     "Comparison video…": "Сравнительное видео…",
     "The first two analyses (3D sessions of pedalling) side by side from their side cameras, stroke against stroke, with the angles and notes over the pictures; exported as MP4": "Первые два анализа (3D-сессии педалирования) рядом с боковых камер, оборот к обороту, с углами и заметками поверх изображения; экспорт в MP4",
     "Add two 3D sessions of pedalling: the first one is the reference.": "Добавьте две 3D-сессии педалирования: первая — эталон.",
-    "The video cannot be made:\n{error}": "Не удалось создать видео:\n{error}"
+    "The video cannot be made:\n{error}": "Не удалось создать видео:\n{error}",
+    "Lumbar correction by heading (experimental)": "Поясничная коррекция по направлению (экспериментально)",
+    "Measures the trunk lean in the direction the person faces, so the hip angle no longer depends on where the person stands in the room. Not yet validated independently: off by default.": "Измеряет наклон туловища в направлении взгляда человека, поэтому угол тазобедренного сустава больше не зависит от его ориентации в комнате. Пока не проверено независимо: по умолчанию выключено.",
+    "Lumbar correction by heading (experimental) was used.": "Использована поясничная коррекция по направлению (экспериментально)."
 }

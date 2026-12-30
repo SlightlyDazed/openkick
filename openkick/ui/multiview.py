@@ -1901,6 +1901,16 @@ class SetupPage(QWidget):
         calibration.addWidget(self.calibration)
         self.level_camera = QCheckBox(tr("Correct camera tilt"))
         calibration.addWidget(self.level_camera)
+        calibration.addSpacing(16)
+        from openkick.multiview import lumbar as _lumbar
+        self.lumbar_heading = QCheckBox(tr("Lumbar correction by heading (experimental)"))
+        self.lumbar_heading.setToolTip(tr("Measures the trunk lean in the direction the person faces, so the hip angle "
+                                          "no longer depends on where the person stands in the room. Not yet validated "
+                                          "independently: off by default."))
+        self.lumbar_heading.setChecked(QSettings().value("multiview/lumbar_mode", _lumbar.DEFAULT_MODE) == "heading")
+        self.lumbar_heading.toggled.connect(
+            lambda on: QSettings().setValue("multiview/lumbar_mode", "heading" if on else _lumbar.DEFAULT_MODE))
+        calibration.addWidget(self.lumbar_heading)
         calibration.addStretch(1)
         col.addLayout(calibration)
         more = QHBoxLayout()
@@ -2748,6 +2758,8 @@ class OpensimPanel(QWidget):
         if state in ("ready", "stale") and result:
             text = tr("Model scaled to the person and moved by inverse kinematics. Its markers end up {cm} cm away "
                       "from the 3D points, on average.", cm=num(result["marker_rms_cm"]))
+            if (result.get("lumbar") or {}).get("mode") == "heading":
+                text += " " + tr("Lumbar correction by heading (experimental) was used.")
             if state == "stale":
                 text = tr("You corrected points after it was computed. Compute it again to see the change.") + " " + text
         else:
@@ -2773,9 +2785,12 @@ class OpensimWorker(QThread):
     """Runs the OpenSim step in another process."""
     done = Signal(dict)
 
-    def __init__(self, folder: Path, trc: Path, height_m: float):
+    def __init__(self, folder: Path, trc: Path, height_m: float, lumbar_mode: str | None = None):
         super().__init__()
+        from openkick.multiview import lumbar
         self.folder, self.trc, self.height = Path(folder), Path(trc), height_m
+        mode = lumbar_mode or QSettings().value("multiview/lumbar_mode", lumbar.DEFAULT_MODE)
+        self.lumbar_mode = mode if mode in lumbar.MODES else lumbar.DEFAULT_MODE
 
     def run(self):
         import json
@@ -2783,7 +2798,7 @@ class OpensimWorker(QThread):
         import sys
         try:
             proc = subprocess.run([sys.executable, "-m", "openkick.multiview.opensim_job", str(self.folder), str(self.trc),
-                                   str(self.height)], capture_output=True, text=True)
+                                   str(self.height), "--lumbar", self.lumbar_mode], capture_output=True, text=True)
             f = self.folder / "result.json"
             res = json.loads(f.read_text()) if f.exists() else {"ok": False, "error": (proc.stderr or proc.stdout)[-1500:]}
         except Exception as e:  # noqa: BLE001 - reported to the user

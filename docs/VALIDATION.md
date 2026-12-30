@@ -565,6 +565,26 @@ hip flexion), with weight 1. The marker error barely changes (3.65 to 3.61 cm).
   not used to choose it, the hip goes from 10.6 to 8.5° and knee and ankle do not change.
 - The augmented chain (*With Pose2Sim's marker network*) does not get this step: it was not measured there.
 
+### The lower back by heading (engine v2.3, experimental, December 2026)
+
+Code: `openkick/multiview/lumbar.py`. In the app: *Lumbar correction by heading (experimental)*, off by default.
+
+`pelvis_tilt` is the outermost rotation of OpenSim's ground–pelvis joint, about the laboratory's fixed Z axis.
+The lumbar step above reads it as the forward lean, which is only true while the person faces +X: at 90° the
+lean lands in `pelvis_list` and the step does nothing, at 180° it works backwards. The heading mode measures
+the lean in the person's own heading instead (the same pelvis orientation taken apart rotation first), frame
+by frame. It adds no inverse-kinematics pass and does not rotate the data; the default mode, `legacy_v21`, is
+byte-identical to engine 2.1.
+
+- **Rotating the people of OpenCap's lab set by 0–180° about the vertical:** hip flexion error with the
+  default step goes from 9.9 to 18.4° depending on the turn; with the heading mode it stays at 8.6°.
+- **Development data** (I-MOVE-23, 22 people, laboratory calibration): hip error 2.9° lower than the default
+  step, better in all 22; knee and ankle unchanged. Walking with turns (17 people): better in all 17.
+- **Confirmation on people not used before** (COMFI, 16 people, protocol frozen before the run): the shape of
+  the hip curve improved in 12 of 16 (−0.6 to −0.8°), but the result did not reach the threshold fixed in
+  advance after correcting for two comparisons (p = 0.07), and the mean hip error grew by 1.0° (a larger
+  offset). It therefore stays experimental until an independent validation.
+
 ### With Pose2Sim's marker network
 
 `python -m validation.opensim_ik --types squats STS DJ walking --augment`

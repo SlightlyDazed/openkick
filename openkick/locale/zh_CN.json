@@ -1291,5 +1291,8 @@
     "Comparison video…": "对比视频…",
     "The first two analyses (3D sessions of pedalling) side by side from their side cameras, stroke against stroke, with the angles and notes over the pictures; exported as MP4": "将前两个分析（蹬踏的 3D 会话）按侧面摄像头并排、逐次蹬踏对齐，在画面上叠加角度和注释；导出为 MP4",
     "Add two 3D sessions of pedalling: the first one is the reference.": "请添加两个蹬踏的 3D 会话：第一个为参照。",
-    "The video cannot be made:\n{error}": "无法生成视频：\n{error}"
+    "The video cannot be made:\n{error}": "无法生成视频：\n{error}",
+    "Lumbar correction by heading (experimental)": "按朝向的腰椎校正（实验性）",
+    "Measures the trunk lean in the direction the person faces, so the hip angle no longer depends on where the person stands in the room. Not yet validated independently: off by default.": "按人面朝的方向测量躯干前倾，使髋关节角度不再取决于人在房间中的朝向。尚未经过独立验证：默认关闭。",
+    "Lumbar correction by heading (experimental) was used.": "已使用按朝向的腰椎校正（实验性）。"
 }

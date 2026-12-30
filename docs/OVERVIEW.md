@@ -5,7 +5,7 @@ person's skeleton automatically in every frame, measures angles and trajectories
 hand whatever the detection gets wrong. It is designed for health and sports professionals who do not
 program.
 
-Developed by Gabriel A. Laurente Caldas (SlightlyDazed). GPLv3 license. Current version: 0.2.0. Status as
+Developed by Gabriel A. Laurente Caldas (SlightlyDazed). GPLv3 license. Current version: 0.3.0. Status as
 of 26 October 2026.
 
 ## The problem it solves

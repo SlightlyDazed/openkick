@@ -1291,5 +1291,8 @@
     "Comparison video…": "비교 영상…",
     "The first two analyses (3D sessions of pedalling) side by side from their side cameras, stroke against stroke, with the angles and notes over the pictures; exported as MP4": "처음 두 분석(페달링 3D 세션)을 측면 카메라로 나란히, 페달링을 맞춰 각도와 메모를 화면에 겹쳐 MP4로 내보냅니다",
     "Add two 3D sessions of pedalling: the first one is the reference.": "페달링 3D 세션 두 개를 추가하세요. 첫 번째가 기준입니다.",
-    "The video cannot be made:\n{error}": "영상을 만들 수 없습니다:\n{error}"
+    "The video cannot be made:\n{error}": "영상을 만들 수 없습니다:\n{error}",
+    "Lumbar correction by heading (experimental)": "방향 기반 요추 보정 (실험적)",
+    "Measures the trunk lean in the direction the person faces, so the hip angle no longer depends on where the person stands in the room. Not yet validated independently: off by default.": "사람이 바라보는 방향에서 몸통 기울기를 측정하므로 고관절 각도가 방 안에서의 방향에 좌우되지 않습니다. 아직 독립 검증 전이며 기본값은 꺼짐입니다.",
+    "Lumbar correction by heading (experimental) was used.": "방향 기반 요추 보정(실험적)을 사용했습니다."
 }

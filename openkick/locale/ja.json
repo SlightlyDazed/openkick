@@ -1291,5 +1291,8 @@
     "Comparison video…": "比較動画…",
     "The first two analyses (3D sessions of pedalling) side by side from their side cameras, stroke against stroke, with the angles and notes over the pictures; exported as MP4": "最初の2つの分析（ペダリングの3Dセッション）を側面カメラで並べ、ペダリングを揃えて角度とメモを重ねて表示し、MP4で書き出します",
     "Add two 3D sessions of pedalling: the first one is the reference.": "ペダリングの3Dセッションを2つ追加してください。最初のものが基準です。",
-    "The video cannot be made:\n{error}": "動画を作成できません:\n{error}"
+    "The video cannot be made:\n{error}": "動画を作成できません:\n{error}",
+    "Lumbar correction by heading (experimental)": "向きによる腰椎補正（試験的）",
+    "Measures the trunk lean in the direction the person faces, so the hip angle no longer depends on where the person stands in the room. Not yet validated independently: off by default.": "人が向いている方向で体幹の傾きを測るため、股関節角度が部屋の中での向きに左右されません。独立した検証はまだです。既定ではオフ。",
+    "Lumbar correction by heading (experimental) was used.": "向きによる腰椎補正（試験的）を使用しました。"
 }

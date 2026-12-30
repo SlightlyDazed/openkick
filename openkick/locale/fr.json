@@ -1291,5 +1291,8 @@
     "Comparison video…": "Vidéo comparative…",
     "The first two analyses (3D sessions of pedalling) side by side from their side cameras, stroke against stroke, with the angles and notes over the pictures; exported as MP4": "Les deux premières analyses (sessions 3D de pédalage) côte à côte depuis leurs caméras latérales, coup de pédale contre coup de pédale, avec angles et notes sur l’image ; exportées en MP4",
     "Add two 3D sessions of pedalling: the first one is the reference.": "Ajoutez deux sessions 3D de pédalage : la première sert de référence.",
-    "The video cannot be made:\n{error}": "Impossible de faire la vidéo :\n{error}"
+    "The video cannot be made:\n{error}": "Impossible de faire la vidéo :\n{error}",
+    "Lumbar correction by heading (experimental)": "Correction lombaire selon le cap (expérimental)",
+    "Measures the trunk lean in the direction the person faces, so the hip angle no longer depends on where the person stands in the room. Not yet validated independently: off by default.": "Mesure l’inclinaison du tronc dans la direction où la personne regarde : l’angle de hanche ne dépend plus de son orientation dans la pièce. Pas encore validé de façon indépendante : désactivé par défaut.",
+    "Lumbar correction by heading (experimental) was used.": "La correction lombaire selon le cap (expérimental) a été utilisée."
 }

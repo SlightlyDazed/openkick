@@ -1291,5 +1291,8 @@
     "Comparison video…": "Vergleichsvideo…",
     "The first two analyses (3D sessions of pedalling) side by side from their side cameras, stroke against stroke, with the angles and notes over the pictures; exported as MP4": "Die ersten beiden Analysen (3D-Sitzungen beim Treten) nebeneinander aus den seitlichen Kameras, Tritt gegen Tritt, mit Winkeln und Notizen im Bild; als MP4 exportiert",
     "Add two 3D sessions of pedalling: the first one is the reference.": "Füge zwei 3D-Sitzungen beim Treten hinzu: die erste ist die Referenz.",
-    "The video cannot be made:\n{error}": "Das Video lässt sich nicht erstellen:\n{error}"
+    "The video cannot be made:\n{error}": "Das Video lässt sich nicht erstellen:\n{error}",
+    "Lumbar correction by heading (experimental)": "Lendenkorrektur nach Blickrichtung (experimentell)",
+    "Measures the trunk lean in the direction the person faces, so the hip angle no longer depends on where the person stands in the room. Not yet validated independently: off by default.": "Misst die Rumpfneigung in der Richtung, in die die Person schaut, damit der Hüftwinkel nicht mehr von ihrer Ausrichtung im Raum abhängt. Noch nicht unabhängig validiert: standardmäßig aus.",
+    "Lumbar correction by heading (experimental) was used.": "Die Lendenkorrektur nach Blickrichtung (experimentell) wurde verwendet."
 }
